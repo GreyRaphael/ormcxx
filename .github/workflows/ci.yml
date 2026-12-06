@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC Release
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Release
+            sanitizers: "OFF"
+            sqlite: "ON"
+          - name: Linux Clang Release
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            build_type: Release
+            sanitizers: "OFF"
+            sqlite: "ON"
+          - name: Linux GCC ASan+UBSan
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Debug
+            sanitizers: "ON"
+            sqlite: "ON"
+          - name: Linux Clang ASan+UBSan
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            build_type: Debug
+            sanitizers: "ON"
+            sqlite: "ON"
+          - name: macOS Apple Clang Release
+            os: macos-latest
+            cc: ""
+            cxx: ""
+            build_type: Release
+            sanitizers: "OFF"
+            sqlite: "ON"
+          - name: Windows VS2022 Release
+            os: windows-2022
+            cc: ""
+            cxx: ""
+            build_type: Release
+            sanitizers: "OFF"
+            sqlite: "OFF"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install SQLite3 dev (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      - name: Configure CMake
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.cc }}" ]; then
+            export CC="${{ matrix.cc }}"
+            export CXX="${{ matrix.cxx }}"
+          fi
+          cmake -S . -B .build \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DORMCXX_ENABLE_SQLITE3=${{ matrix.sqlite }} \
+            -DORMCXX_ENABLE_SANITIZERS=${{ matrix.sanitizers }} \
+            -DORMCXX_WERROR=ON
+
+      - name: Build
+        shell: bash
+        run: cmake --build .build --config ${{ matrix.build_type }} -j 4
+
+      - name: Run CTest
+        shell: bash
+        run: ctest --test-dir .build -C ${{ matrix.build_type }} --output-on-failure
+
+      - name: Run Example
+        if: matrix.sqlite == 'ON'
+        shell: bash
+        run: ./.build/basic_usage
+
+      - name: Standalone -fno-exceptions Check
+        if: runner.os == 'Linux' && matrix.build_type == 'Release'
+        shell: bash
+        run: |
+          for std in c++20 c++23; do
+            ${{ matrix.cxx }} -std=${std} -O2 -fno-exceptions -Wall -Wextra -Wpedantic -Werror \
+              -DDOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS \
+              -Iinclude -Ithird_party/refl/include -isystem third_party/doctest \
+              tests/test_sqlite.cpp -lsqlite3 -lpthread -o /tmp/ormcxx_noexcept_${std}
+            /tmp/ormcxx_noexcept_${std}
+            rm -f /tmp/ormcxx_noexcept_${std}
+          done
+
+  mysql-postgres-integration:
+    name: Linux GCC MySQL & PostgreSQL Integration
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ormcxx_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: root
+          POSTGRES_DB: ormcxx_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install DB dev packages
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libmysqlclient-dev libpq-dev pkg-config
+
+      - name: Configure and Build
+        run: |
+          cmake -S . -B .build-db \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DORMCXX_ENABLE_SQLITE3=ON \
+            -DORMCXX_ENABLE_MYSQL=ON \
+            -DORMCXX_ENABLE_POSTGRESQL=ON \
+            -DORMCXX_ENABLE_SANITIZERS=ON \
+            -DORMCXX_WERROR=ON
+          cmake --build .build-db -j 4
+
+      - name: Run All Tests
+        env:
+          ORMCXX_MYSQL_HOST: 127.0.0.1
+          ORMCXX_MYSQL_USER: root
+          ORMCXX_MYSQL_PASS: root
+          ORMCXX_MYSQL_DB: ormcxx_test
+          ORMCXX_MYSQL_PORT: 3306
+          ORMCXX_PG_HOST: 127.0.0.1
+          ORMCXX_PG_USER: postgres
+          ORMCXX_PG_PASS: root
+          ORMCXX_PG_DB: ormcxx_test
+          ORMCXX_PG_PORT: 5432
+        run: ctest --test-dir .build-db --output-on-failure

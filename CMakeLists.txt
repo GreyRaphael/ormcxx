@@ -171,3 +171,8 @@ if(ORMCXX_BUILD_TESTS)
         ormcxx_add_test(test_postgresql tests/test_postgresql.cpp ormcxx::postgresql)
     endif()
 endif()
+
+if(ORMCXX_BUILD_EXAMPLES AND ORMCXX_ENABLE_SQLITE3)
+    add_executable(basic_usage examples/basic_usage.cpp)
+    target_link_libraries(basic_usage PRIVATE ormcxx_dev ormcxx::sqlite Threads::Threads)
+endif()
