@@ -125,7 +125,7 @@ jobs:
                   buckets["📦 其他变更"].append(f"- {subj} (`{sha}`)")
 
           out = [f"# ormcxx {tag} 发布说明\n"]
-          out.append("纯 C++20+ Header-Only、无宏反射、类型安全的现代 C++ ORM 库（基于 `refl`，支持 SQLite3 / MySQL / PostgreSQL，跨平台支持 Linux / macOS / Windows）。\n")
+          out.append("纯 C++20+ Header-Only、无宏反射、类型安全的现代 C++ ORM 库（基于 `refl`，支持 SQLite3 / DuckDB / MySQL / PostgreSQL，跨平台支持 Linux / macOS / Windows）。\n")
           for title, _ in groups:
               items = buckets[title]
               if items:
@@ -134,11 +134,11 @@ jobs:
                   out.append("")
 
           out.append("## 📦 快速集成\n")
-          out.append("- **直接拷贝头文件**：下载下方附件 `ormcxx-" + tag + "-headers.tar.gz`（或 `.zip`），解压后将 `third_party` 加入头文件搜索路径并链接所需数据库驱动（如 `-lsqlite3`）即可 `#include \"ormcxx/sqlite.hpp\"` 使用；")
+          out.append("- **直接拷贝头文件**：下载下方附件 `ormcxx-" + tag + "-headers.tar.gz`（或 `.zip`），解压后将 `third_party` 加入头文件搜索路径并链接所需数据库驱动（如 `-lsqlite3`、`-lduckdb`）即可 `#include \"ormcxx/sqlite.hpp\"` 使用；")
           out.append("- **CMake 子目录 / Submodule / FetchContent**：")
           out.append("```cmake")
           out.append("add_subdirectory(third_party/ormcxx)")
-          out.append("target_link_libraries(your_app PRIVATE ormcxx::sqlite)  # 或 ormcxx::mysql / ormcxx::postgresql / ormcxx::ormcxx")
+          out.append("target_link_libraries(your_app PRIVATE ormcxx::sqlite)  # 或 ormcxx::duckdb / ormcxx::mysql / ormcxx::postgresql / ormcxx::ormcxx")
           out.append("```\n")
 
           if prev_tag:
