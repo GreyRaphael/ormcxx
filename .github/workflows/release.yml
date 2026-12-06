@@ -172,10 +172,10 @@ jobs:
           static_assert(REFL_VERSION_MAJOR >= 1);
           struct Item { std::int64_t id{}; std::string name; };
           int main() {
-            ormcxx::db<ormcxx::sqlite> db;
-            if (!db.open(":memory:") || !db.create_table<Item>()) return 1;
-            if (!db.insert(Item{1, "ok"})) return 1;
-            auto rows = db.from<Item>().all();
+            auto db = ormcxx::sqlite::open();
+            if (!db || !db->create_table<Item>()) return 1;
+            if (!db->insert(Item{1, "ok"})) return 1;
+            auto rows = db->from<Item>().all();
             return (rows && rows->size() == 1 && rows->front().name == "ok") ? 0 : 1;
           }
           EOF

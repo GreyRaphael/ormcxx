@@ -7,14 +7,17 @@
 - **纯 C++20+ Header-Only & 无宏反射**：
   - 聚合体结构体开箱即用，零模板注册、零宏定义、无全局运行时元数据表（Zero-SIOF、天然线程安全）。
   - 表名、列名别名（`refl::alias`）、跳过字段（`refl::skip`）与主键/约束均通过 `refl::meta_config<T>` 非侵入式声明；私有成员可通过 `refl::reflect_access` 扩展。
-- **简洁直观的统一 API**：
-  - 一套统一动词：`open` / `create_table` / `drop_table` / `insert` / `insert_id` / `upsert` / `update` / `remove` / `query` / `execute` / `transaction`。
-  - 轻量链式 DSL：`from<T>()`、`select(...)`、`join` / `left_join` / `right_join`、`where`、`group_by`、`having`、`order_by`、`limit` / `offset`，全程参数化绑定防 SQL 注入。
-- **无异常核心 & `expected<T, error>`**：
-  - 全部操作返回 `ormcxx::expected<T, ormcxx::error>`（兼容 `-fno-exceptions`），并适配 `refl::expected_void_like` 短路协议。
+- **现代 C++20 数据库 API**：
+  - **独立后端工厂**：无“僵尸默认连接”状态，通过 `sqlite::open({...})`、`duckdb::open({...})` / `duckdb::open_shared(db)`、`mysql::open({...})`、`postgresql::open({...})` 直接获取所有权句柄 `result<db<Backend>>`。
+  - **统一执行器抽象 & 显式事务句柄**：`db<Backend>` 与 `tx<Backend>` 共享同一 `ormcxx::executor` 接口；事务闭包 `db.transaction([&](auto& tx) { ... })` 传入显式 `tx&`，失败自动回滚。
+  - **主键三件套与流式迭代**：`find<T>(pk...)`、`erase<T>(pk...)`、`patch<T>(pk, set<&T::field>(val)...)` 以及零整表分配的 `.each(cb, args...)` / `query_each(...)`。
+  - **列变量模板与强类型预编译**：`col<&T::field>`、`set<&T::field>(val)`、`order_by<&T::field>(asc/desc)`、`group_by<&T::field>()` 与 `arg<T>` 占位符；支持编译期跨表校验与参数类型校验，以及可复用的 `db.prepare(...)`（返回强类型 `prepared_query` / `prepared_command`）。
+- **无异常核心 & `result<T>` + 原生 `<chrono>`**：
+  - 全部操作返回 `ormcxx::result<T>`（即 `ormcxx::expected<T, ormcxx::error>`，兼容 `-fno-exceptions`），并适配 `refl::expected_void_like` 短路协议。
+  - 原生映射 C++20 `<chrono>` 类型：`year_month_day`、`sys_days`、`sys_seconds`、`sys_time<milliseconds>` 与 `sys_time<microseconds>`。
 - **安全与跨平台**：
   - 无 `static` 连接级错误状态竞争，杜绝空指针解引用、越界拷贝与非安全数值解析（全量使用 `<charconv>`），通过 ASan + UBSan 严格验证。
-  - 内置实例级 RAII 线程安全连接池 `ormcxx::connection_pool<Backend>`。
+  - 内置实例级 RAII 线程安全连接池 `ormcxx::connection_pool<Backend>`（直接使用各后端专属 `Backend::options`）。
 
 ## 编译器基线
 
@@ -25,6 +28,7 @@
 ## 快速上手
 
 ```cpp
+#include <chrono>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -37,6 +41,7 @@ struct User {
   std::string name;
   std::optional<std::string> email;
   int age{};
+  std::chrono::year_month_day joined{};
 };
 
 template <>
@@ -48,46 +53,82 @@ struct refl::meta_config<User> {
                                ormcxx::varchar<64>),
       refl::field<&User::email>(ormcxx::varchar<128>),
       refl::field<&User::age>(ormcxx::not_null),
+      refl::field<&User::joined>(ormcxx::not_null),
   };
 };
 
 int main() {
+  using namespace std::chrono;
+  using ormcxx::arg;
   using ormcxx::col;
+  using ormcxx::set;
 
-  ormcxx::db<ormcxx::sqlite> db;
-  db.open(":memory:");
+  auto db_res = ormcxx::sqlite::open({.path = ":memory:", .foreign_keys = true});
+  if (!db_res) {
+    std::cerr << db_res.error().describe() << "\n";
+    return 1;
+  }
+  auto& db = *db_res;
   db.create_table<User>();
 
-  auto id = db.insert_id(User{0, "alice", "alice@example.com", 28});
+  auto id = db.insert_id(
+      User{0, "alice", "alice@example.com", 28, 2026y / December / 7d});
   db.insert(std::vector<User>{
-      {0, "bob", std::nullopt, 22},
-      {0, "carol", "carol@example.com", 31},
+      {0, "bob", std::nullopt, 22, 2026y / December / 7d},
+      {0, "carol", "carol@example.com", 31, 2026y / December / 7d},
   });
 
-  // 按主键局部字段更新
-  db.update<&User::age>(User{*id, "", std::nullopt, 29});
+  // 主键三件套：find / patch / erase
+  auto found = db.find<User>(*id);
+  db.patch<User>(*id, set<&User::age>(29), set<&User::email>(std::nullopt));
 
-  // 参数化链式查询
-  auto users = db.from<User>()
-                   .where(col<&User::age>() >= 25 &&
-                          col<&User::email>().is_not_null())
-                   .order_by(col<&User::id>().asc())
-                   .all();
+  // 流式条件查询（col<&T::field> + order_by<&T::field> + each）
+  db.from<User>()
+      .where(col<&User::age> >= 25 && col<&User::name> != "bob")
+      .order_by<&User::id>(ormcxx::desc)
+      .each([](const User& u) {
+        std::cout << u.id << ": " << u.name << " (" << u.age << ")\n";
+      });
 
-  if (users) {
-    for (const auto& u : *users) {
-      std::cout << u.id << ": " << u.name << " (" << u.age << ")\n";
-    }
+  // 强类型可复用 prepare()
+  auto lookup = db.prepare(
+      db.from<User>().where(col<&User::age> >= arg<int>).order_by<&User::id>());
+  if (lookup) {
+    auto adults = lookup->all(25);
+    auto first = lookup->one(30);
+    (void)adults;
+    (void)first;
   }
 
-  // 原生参数化 SQL 与事务闭包
-  auto total = db.query_one<std::int64_t>(
-      "SELECT COUNT(*) FROM users WHERE age >= ?", 25);
-  db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
-    return db.execute("UPDATE users SET age = age + 1 WHERE id = ?", *id)
-        .transform([](auto) {});
+  // 显式事务句柄 tx&（db 与 tx 均满足 ormcxx::executor）
+  db.transaction([&](auto& tx) -> ormcxx::result<void> {
+    auto r = tx.execute("UPDATE users SET age = age + 1 WHERE id = ?", *id);
+    if (!r) {
+      return ormcxx::unexpected<ormcxx::error>(r.error());
+    }
+    return {};
   });
+
+  // 按主键删除
+  (void)db.erase<User>(999);
 }
+```
+
+## 后端打开方式与连接池
+
+| 后端 | 工厂函数与专属配置 `Backend::options` |
+|---|---|
+| SQLite3 | `sqlite::open()` / `sqlite::open("app.db")` / `sqlite::open({.path = "app.db", .wal_mode = true, .busy_timeout_ms = 5000})` |
+| DuckDB | `duckdb::open()` / `duckdb::open("analytics.duckdb")` / `duckdb::open({.path = ..., .read_only = true, .threads = 4, .memory_limit = "2GB"})` / `duckdb::open_shared(db)` |
+| MySQL / MariaDB | `mysql::open({.host = "127.0.0.1", .user = "root", .password = "...", .database = "app", .port = 3306, .charset = "utf8mb4"})` |
+| PostgreSQL | `postgresql::open({.host = "127.0.0.1", .user = "postgres", .password = "...", .database = "app", .port = 5432, .sslmode = "prefer"})` |
+
+连接池直接使用对应后端的 `options`：
+
+```cpp
+ormcxx::connection_pool<ormcxx::sqlite> pool(
+    ormcxx::pool_options{.min_size = 1, .max_size = 4},
+    ormcxx::sqlite::options{.path = "app.db", .wal_mode = true});
 ```
 
 ## Schema 属性与类型映射
@@ -117,6 +158,8 @@ int main() {
 | `std::string` | `TEXT` | `VARCHAR` | `TEXT`（键列默认 `VARCHAR(255)`） | `TEXT` |
 | `std::array<char, N>` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` |
 | `ormcxx::blob` (`std::vector<std::byte>`) / `std::vector<char>` | `BLOB` | `BLOB` | `BLOB` | `BYTEA` |
+| `std::chrono::year_month_day` / `sys_days` | `TEXT` | `DATE` | `DATE` | `DATE` |
+| `std::chrono::sys_seconds` / `sys_time<ms/us>` | `TEXT` | `TIMESTAMP` | `DATETIME` | `TIMESTAMP` |
 | `ormcxx::date` / `time` | `TEXT` | `DATE` / `TIME` | `DATE` / `TIME` | `DATE` / `TIME` |
 | `ormcxx::datetime` / `timestamp` | `TEXT` | `TIMESTAMP` | `DATETIME` / `TIMESTAMP` | `TIMESTAMP` |
 | `ormcxx::decimal<P, S>` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `NUMERIC(P,S)` |
@@ -132,8 +175,8 @@ int main() {
 | `ORMCXX_TABLE(Type, TableName, ...)` | 全局作用域非侵入式声明表元数据（`TableName` 传 `""` 时自动使用类型短名） |
 | `ORMCXX_INTRUSIVE_TABLE(Type, TableName, ...)` | 在含 `private` 成员的 `class` 内侵入式声明表元数据 |
 | `ORMCXX_FIELD(Member, ...)` | 在上述两个表宏内声明字段与约束（自动引入 `ormcxx::attrs` 与 `refl::alias` / `refl::skip`，支持 0~15 个属性） |
-| `ORMCXX_TRY(Expr)` | `expected<T, error>` 错误提前返回传播 |
-| `ORMCXX_TRY_ASSIGN(VarDecl, Expr)` | 解包 `expected<T, error>` 并赋值或绑定变量，失败则提前返回 |
+| `ORMCXX_TRY(Expr)` | `result<T>` / `expected<T, error>` 错误提前返回传播 |
+| `ORMCXX_TRY_ASSIGN(VarDecl, Expr)` | 解包 `result<T>` 并赋值或绑定变量，失败则提前返回 |
 
 ```cpp
 #include "ormcxx/macros.hpp"
@@ -146,9 +189,9 @@ ORMCXX_TABLE(User, "users",
   ORMCXX_FIELD(age, not_null)
 );
 
-auto tx = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
-  ORMCXX_TRY_ASSIGN(auto uid, db.insert_id(User{0, "alice", "a@b.com", 28}));
-  ORMCXX_TRY(db.execute("UPDATE users SET age = age + 1 WHERE id = ?", uid));
+auto res = db.transaction([&](auto& tx) -> ormcxx::result<void> {
+  ORMCXX_TRY_ASSIGN(auto uid, tx.insert_id(User{0, "alice", "a@b.com", 28}));
+  ORMCXX_TRY(tx.execute("UPDATE users SET age = age + 1 WHERE id = ?", uid));
   return {};
 });
 ```
