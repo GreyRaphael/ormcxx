@@ -196,6 +196,23 @@ auto res = db.transaction([&](auto& tx) -> ormcxx::result<void> {
 });
 ```
 
+## 文档目录（`docs/`）
+
+- [快速开始与项目集成](./docs/getting-started.md) — 驱动安装、CMake / `FetchContent` / 纯头文件接入、`result<T>` 错误处理
+- [模型定义与类型映射](./docs/schema-and-types.md) — 普通聚合体、`refl::meta_config<T>`、可选宏、Schema 属性、`<chrono>` 与类型边界
+- [CRUD、链式 DSL 与 `prepare()`](./docs/query-and-crud.md) — `find`/`patch`/`erase`、`col<&T::field>`、JOIN/聚合、流式 `.each()`、预编译复用
+- [事务、连接池与后端配置](./docs/transactions-and-backends.md) — `tx<Backend>`、`executor`、`connection_pool`、SQLite/DuckDB/MySQL/PostgreSQL 选项说明
+
+## 示例程序（`examples/`）
+
+| 示例文件 | 构建目标 / 依赖 | 内容概要 |
+|---|---|---|
+| [`examples/basic_usage.cpp`](./examples/basic_usage.cpp) | `basic_usage`（SQLite3） | 建表、CRUD、主键三件套、`.each()`、事务、`prepare()`、连接池全览 |
+| [`examples/schema_and_types.cpp`](./examples/schema_and_types.cpp) | `schema_and_types`（SQLite3） | 聚合体、`refl::meta_config<T>`、`ORMCXX_TABLE`/`ORMCXX_INTRUSIVE_TABLE`、`<chrono>`、`decimal`、`blob`、联合主键三件套 |
+| [`examples/query_dsl_and_prepared.cpp`](./examples/query_dsl_and_prepared.cpp) | `query_dsl_and_prepared`（SQLite3） | `where`/`in`/`between`/`like`、`inner_join`/`group_by`/`having`/聚合、流式 `.each()`、预编译增删改查、离线 SQL |
+| [`examples/transactions_and_pool.cpp`](./examples/transactions_and_pool.cpp) | `transactions_and_pool`（SQLite3） | `ormcxx::executor` 通用仓储、闭包/手动事务回滚、WAL 文件库多线程连接池 |
+| [`examples/duckdb_analytics.cpp`](./examples/duckdb_analytics.cpp) | `duckdb_analytics`（DuckDB） | `duckdb::open` 配置、`duckdb::open_shared`、批量 `<chrono>` 入库、分析聚合、流式读取与 `prepare()` |
+
 ## 构建与测试
 
 使用系统或官方发行版安装的开发库（如 Debian/Ubuntu 下的 `libsqlite3-dev`、`libmysqlclient-dev`、`libpq-dev`，以及 DuckDB 官方 `libduckdb` 的 `duckdb.h` / `libduckdb`）：
@@ -206,7 +223,11 @@ cd ormcxx
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
+
 ./build/basic_usage
+./build/schema_and_types
+./build/query_dsl_and_prepared
+./build/transactions_and_pool
 ```
 
 开启 ASan + UBSan：
