@@ -185,18 +185,20 @@ class sqlite_row_reader {
 
 }  // namespace detail
 
+struct sqlite_options {
+  std::string path{":memory:"};
+  bool read_only{false};
+  bool create_if_missing{true};
+  int busy_timeout_ms{5000};
+  bool foreign_keys{true};
+  bool wal_mode{false};
+};
+
 class sqlite {
  public:
   static constexpr dialect_kind dialect_v = dialect_kind::sqlite;
 
-  struct options {
-    std::string path{":memory:"};
-    bool read_only{false};
-    bool create_if_missing{true};
-    int busy_timeout_ms{5000};
-    bool foreign_keys{true};
-    bool wal_mode{false};
-  };
+  using options = sqlite_options;
 
   class prepared_statement {
    public:

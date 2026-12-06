@@ -256,21 +256,23 @@ struct mysql_conn_holder {
 
 }  // namespace detail
 
+struct mysql_options {
+  std::string host{"127.0.0.1"};
+  std::string user{};
+  std::string password{};
+  std::string database{};
+  std::uint16_t port{3306};
+  int timeout_seconds{5};
+  std::string charset{"utf8mb4"};
+  std::size_t max_result_buffer_size{16u * 1024u * 1024u};
+};
+
 class mysql {
  public:
   static constexpr dialect_kind dialect_v = dialect_kind::mysql;
   static constexpr unsigned long max_buffer_hard_limit = 1024UL * 1024UL * 1024UL;
 
-  struct options {
-    std::string host{"127.0.0.1"};
-    std::string user{};
-    std::string password{};
-    std::string database{};
-    std::uint16_t port{3306};
-    int timeout_seconds{5};
-    std::string charset{"utf8mb4"};
-    std::size_t max_result_buffer_size{16u * 1024u * 1024u};
-  };
+  using options = mysql_options;
 
   class prepared_statement {
    public:
@@ -415,14 +417,14 @@ class mysql {
 
     if (opts.timeout_seconds > 0) {
       unsigned int timeout = static_cast<unsigned int>(opts.timeout_seconds);
-      if (mysql_options(raw, MYSQL_OPT_CONNECT_TIMEOUT, &timeout) != 0) {
+      if (::mysql_options(raw, MYSQL_OPT_CONNECT_TIMEOUT, &timeout) != 0) {
         return make_conn_error(raw, errc::connection_failed, {});
       }
     }
 
     const char* charset =
         opts.charset.empty() ? "utf8mb4" : opts.charset.c_str();
-    if (mysql_options(raw, MYSQL_SET_CHARSET_NAME, charset) != 0) {
+    if (::mysql_options(raw, MYSQL_SET_CHARSET_NAME, charset) != 0) {
       return make_conn_error(raw, errc::connection_failed, {});
     }
 

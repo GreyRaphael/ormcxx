@@ -760,16 +760,18 @@ class duckdb_row_reader {
 
 }  // namespace detail
 
+struct duckdb_options {
+  std::string path{":memory:"};
+  bool read_only{false};
+  std::size_t threads{0};
+  std::string memory_limit{};
+};
+
 class duckdb {
  public:
   static constexpr dialect_kind dialect_v = dialect_kind::duckdb;
 
-  struct options {
-    std::string path{":memory:"};
-    bool read_only{false};
-    std::size_t threads{0};
-    std::string memory_limit{};
-  };
+  using options = duckdb_options;
 
   class prepared_statement {
    public:
@@ -908,7 +910,7 @@ class duckdb {
     close();
 
     expected<std::shared_ptr<detail::duckdb_instance>, error> inst_res =
-        unexpected<error>(make_error(errc::connection_failed, "uninitialized"));
+        make_error(errc::connection_failed, "uninitialized");
 
     if (!opts.read_only && opts.threads == 0 && opts.memory_limit.empty()) {
       inst_res = detail::duckdb_instance_registry::get().open(opts.path);

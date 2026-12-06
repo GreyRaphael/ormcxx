@@ -176,19 +176,21 @@ class pg_row_reader {
 
 }  // namespace detail
 
+struct postgresql_options {
+  std::string host{"127.0.0.1"};
+  std::string user{};
+  std::string password{};
+  std::string database{};
+  std::uint16_t port{5432};
+  int timeout_seconds{5};
+  std::string sslmode{};
+};
+
 class postgresql {
  public:
   static constexpr dialect_kind dialect_v = dialect_kind::postgresql;
 
-  struct options {
-    std::string host{"127.0.0.1"};
-    std::string user{};
-    std::string password{};
-    std::string database{};
-    std::uint16_t port{5432};
-    int timeout_seconds{5};
-    std::string sslmode{};
-  };
+  using options = postgresql_options;
 
   class prepared_statement {
    public:
