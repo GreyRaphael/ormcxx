@@ -1,0 +1,612 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <optional>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+#include "ormcxx/pool.hpp"
+#include "ormcxx/sqlite.hpp"
+
+namespace sqlite_entities {
+
+enum class Status : std::uint8_t { Inactive = 0, Active = 1, Banned = 2 };
+
+struct User {
+  std::int64_t id{};
+  std::string name;
+  std::optional<std::string> email;
+  int age{};
+  Status status{Status::Active};
+};
+
+struct Order {
+  std::int64_t id{};
+  std::int64_t user_id{};
+  std::int64_t amount{};
+  std::string item;
+};
+
+struct AllTypes {
+  std::int64_t id{};
+  bool flag{};
+  char ch{};
+  std::int16_t i16{};
+  std::uint32_t u32{};
+  std::uint64_t u64{};
+  double score{};
+  std::string text;
+  std::array<char, 6> fixed_code{};
+  ormcxx::blob raw_blob{};
+  std::vector<char> char_blob{};
+  ormcxx::date biz_date{};
+  ormcxx::time biz_time{};
+  ormcxx::datetime paid_at{};
+  ormcxx::timestamp created_at{};
+  ormcxx::decimal<12, 2> amount{};
+  std::optional<int> opt_int{};
+};
+
+struct CompositeKv {
+  int ns{};
+  std::string k;
+  std::string v;
+};
+
+struct TagPair {
+  int a{};
+  int b{};
+};
+
+class Note {
+ public:
+  Note() = default;
+  Note(std::int64_t id, std::string body) : id_(id), body_(std::move(body)) {}
+
+  [[nodiscard]] std::int64_t id() const noexcept { return id_; }
+  [[nodiscard]] const std::string& body() const noexcept { return body_; }
+
+ private:
+  friend struct refl::reflect_access;
+
+  static constexpr std::string_view refl_name() noexcept { return "notes"; }
+  static constexpr auto refl_fields() noexcept {
+    return std::tuple{
+        refl::field<&Note::id_>(ormcxx::primary_key, ormcxx::auto_increment),
+        refl::field<&Note::body_>(ormcxx::not_null),
+    };
+  }
+
+  std::int64_t id_{};
+  std::string body_{};
+};
+
+}  // namespace sqlite_entities
+
+template <>
+struct refl::meta_config<sqlite_entities::User> {
+  static constexpr std::string_view name = "users";
+  static constexpr auto fields = std::tuple{
+      refl::field<&sqlite_entities::User::id>(ormcxx::primary_key,
+                                              ormcxx::auto_increment),
+      refl::field<&sqlite_entities::User::name>(ormcxx::not_null,
+                                                ormcxx::unique),
+      refl::field<&sqlite_entities::User::email>(),
+      refl::field<&sqlite_entities::User::age>(ormcxx::not_null),
+      refl::field<&sqlite_entities::User::status>(ormcxx::not_null),
+  };
+};
+
+template <>
+struct refl::meta_config<sqlite_entities::Order> {
+  static constexpr std::string_view name = "orders";
+  static constexpr auto fields = std::tuple{
+      refl::field<&sqlite_entities::Order::id>(ormcxx::primary_key,
+                                               ormcxx::auto_increment),
+      refl::field<&sqlite_entities::Order::user_id>(ormcxx::not_null),
+      refl::field<&sqlite_entities::Order::amount>(ormcxx::not_null),
+      refl::field<&sqlite_entities::Order::item>(ormcxx::not_null),
+  };
+};
+
+template <>
+struct refl::meta_config<sqlite_entities::AllTypes> {
+  static constexpr std::string_view name = "all_types";
+  static constexpr auto fields = std::tuple{
+      refl::field<&sqlite_entities::AllTypes::id>(ormcxx::primary_key,
+                                                  ormcxx::auto_increment),
+      refl::field<&sqlite_entities::AllTypes::flag>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::ch>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::i16>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::u32>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::u64>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::score>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::text>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::fixed_code>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::raw_blob>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::char_blob>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::biz_date>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::biz_time>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::paid_at>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::created_at>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::amount>(ormcxx::not_null),
+      refl::field<&sqlite_entities::AllTypes::opt_int>(),
+  };
+};
+
+template <>
+struct refl::meta_config<sqlite_entities::CompositeKv> {
+  static constexpr std::string_view name = "composite_kv";
+  static constexpr auto fields = std::tuple{
+      refl::field<&sqlite_entities::CompositeKv::ns>(ormcxx::primary_key),
+      refl::field<&sqlite_entities::CompositeKv::k>(ormcxx::primary_key),
+      refl::field<&sqlite_entities::CompositeKv::v>(ormcxx::not_null),
+  };
+};
+
+template <>
+struct refl::meta_config<sqlite_entities::TagPair> {
+  static constexpr std::string_view name = "tag_pairs";
+  static constexpr auto fields = std::tuple{
+      refl::field<&sqlite_entities::TagPair::a>(ormcxx::primary_key),
+      refl::field<&sqlite_entities::TagPair::b>(ormcxx::primary_key),
+  };
+};
+
+TEST_CASE("sqlite connection lifecycle and error handling") {
+  ormcxx::db<ormcxx::sqlite> db;
+  CHECK(!db.is_open());
+
+  auto not_conn = db.ping();
+  CHECK(!not_conn.has_value());
+  CHECK(not_conn.error().code == ormcxx::errc::not_connected);
+
+  auto empty_path = db.open("");
+  CHECK(!empty_path.has_value());
+  CHECK(empty_path.error().code == ormcxx::errc::invalid_argument);
+
+  REQUIRE(db.open(":memory:").has_value());
+  CHECK(db.is_open());
+  CHECK(db.ping().has_value());
+
+  auto bad_sql = db.execute("SELECT * FROM missing_table");
+  CHECK(!bad_sql.has_value());
+  CHECK(bad_sql.error().code == ormcxx::errc::prepare_failed);
+
+  db.close();
+  CHECK(!db.is_open());
+}
+
+TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
+  using sqlite_entities::CompositeKv;
+  using sqlite_entities::Note;
+  using sqlite_entities::Status;
+  using sqlite_entities::TagPair;
+  using sqlite_entities::User;
+
+  ormcxx::db<ormcxx::sqlite> db;
+  REQUIRE(db.open(":memory:").has_value());
+  REQUIRE(db.create_table<User>().has_value());
+  REQUIRE(db.create_table<CompositeKv>().has_value());
+  REQUIRE(db.create_table<TagPair>().has_value());
+  REQUIRE(db.create_table<Note>().has_value());
+
+  // insert_id
+  auto id1 = db.insert_id(User{0, "alice", "alice@ex.com", 28, Status::Active});
+  REQUIRE(id1.has_value());
+  CHECK(*id1 == 1);
+
+  auto id2 = db.insert_id(User{0, "bob", std::nullopt, 19, Status::Inactive});
+  REQUIRE(id2.has_value());
+  CHECK(*id2 == 2);
+
+  // Batch insert
+  std::vector<User> batch{
+      {0, "carol", "carol@ex.com", 32, Status::Active},
+      {0, "dave", std::nullopt, 41, Status::Banned},
+  };
+  auto inserted = db.insert(batch);
+  REQUIRE(inserted.has_value());
+  CHECK(*inserted == 2);
+
+  // Empty batch is a no-op returning 0
+  std::vector<User> empty_batch;
+  auto empty_res = db.insert(empty_batch);
+  REQUIRE(empty_res.has_value());
+  CHECK(*empty_res == 0);
+
+  // Full update by PK
+  User u2_new{2, "bob_updated", "bob@ex.com", 20, Status::Active};
+  auto upd1 = db.update(u2_new);
+  REQUIRE(upd1.has_value());
+  CHECK(*upd1 == 1);
+
+  auto fetched2 =
+      db.from<User>().where(ormcxx::col<&User::id>() == 2).one();
+  REQUIRE(fetched2.has_value());
+  REQUIRE(fetched2->has_value());
+  CHECK((*fetched2)->name == "bob_updated");
+  CHECK((*fetched2)->email == std::optional<std::string>{"bob@ex.com"});
+  CHECK((*fetched2)->age == 20);
+  CHECK((*fetched2)->status == Status::Active);
+
+  // Partial update<&User::age> leaves name/email/status untouched
+  User partial_u2{2, "SHOULD_NOT_CHANGE", std::nullopt, 21, Status::Banned};
+  auto upd_part = db.update<&User::age>(partial_u2);
+  REQUIRE(upd_part.has_value());
+  CHECK(*upd_part == 1);
+
+  auto fetched2_after =
+      db.from<User>().where(ormcxx::col<&User::id>() == 2).one();
+  REQUIRE(fetched2_after.has_value());
+  REQUIRE(fetched2_after->has_value());
+  CHECK((*fetched2_after)->name == "bob_updated");
+  CHECK((*fetched2_after)->age == 21);
+  CHECK((*fetched2_after)->status == Status::Active);
+
+  // Upsert (insert new + update existing)
+  CHECK(db.upsert(User{2, "bob_upserted", std::nullopt, 22, Status::Inactive})
+            .value() == 1);
+  CHECK(db.upsert(User{99, "zoe", "zoe@ex.com", 25, Status::Active}).value() ==
+        1);
+
+  auto zoe = db.from<User>().where(ormcxx::col<&User::id>() == 99).one();
+  REQUIRE(zoe.has_value());
+  REQUIRE(zoe->has_value());
+  CHECK((*zoe)->name == "zoe");
+
+  // Composite PK upsert & PK-only DO NOTHING
+  CHECK(db.upsert(CompositeKv{1, "lang", "cpp"}).value() == 1);
+  CHECK(db.upsert(CompositeKv{1, "lang", "c++20"}).value() == 1);
+  auto kv = db.from<CompositeKv>()
+                .where(ormcxx::col<&CompositeKv::ns>() == 1 &&
+                       ormcxx::col<&CompositeKv::k>() == "lang")
+                .one();
+  REQUIRE(kv.has_value());
+  REQUIRE(kv->has_value());
+  CHECK((*kv)->v == "c++20");
+
+  CHECK(db.upsert(TagPair{1, 2}).value() == 1);
+  CHECK(db.upsert(TagPair{1, 2}).value() == 0);
+
+  // Private-member class via refl::reflect_access
+  auto note_id = db.insert_id(Note{0, "private fields work"});
+  REQUIRE(note_id.has_value());
+  auto notes = db.from<Note>().all();
+  REQUIRE(notes.has_value());
+  REQUIRE(notes->size() == 1);
+  CHECK(notes->front().id() == *note_id);
+  CHECK(notes->front().body() == "private fields work");
+
+  // Remove by PK
+  CHECK(db.remove(User{99, "", std::nullopt, 0, Status::Active}).value() == 1);
+  CHECK(db.from<User>().where(ormcxx::col<&User::id>() == 99).count().value() ==
+        0);
+
+  // Drop table
+  CHECK(db.drop_table<TagPair>().has_value());
+}
+
+TEST_CASE("sqlite all data types roundtrip and null safety") {
+  using sqlite_entities::AllTypes;
+
+  ormcxx::db<ormcxx::sqlite> db;
+  REQUIRE(db.open(":memory:").has_value());
+  REQUIRE(db.create_table<AllTypes>().has_value());
+
+  AllTypes src{};
+  src.flag = true;
+  src.ch = 'K';
+  src.i16 = -32000;
+  src.u32 = 4000000000u;
+  src.u64 = 9000000000000000000ULL;
+  src.score = 98.75;
+  src.text = "";  // empty string must NOT become SQL NULL
+  src.fixed_code = {'A', 'B', 'C', 'D', 'E', 'F'};  // full 6 chars, no '\0'
+  src.raw_blob = {std::byte{0x00}, std::byte{0xFF}, std::byte{0x42}};
+  src.char_blob = {'x', '\0', 'y'};
+  src.biz_date = "2026-12-06";
+  src.biz_time = "10:45:30";
+  src.paid_at = "2026-12-06 10:45:30";
+  src.created_at = "2026-12-06 10:45:31";
+  src.amount = "12345.67";
+  src.opt_int = std::nullopt;
+
+  auto id = db.insert_id(src);
+  REQUIRE(id.has_value());
+
+  // Verify empty string was stored as empty string, not NULL
+  auto is_null_check = db.query_one<int>(
+      "SELECT text IS NULL FROM all_types WHERE id = ?", *id);
+  REQUIRE(is_null_check.has_value());
+  CHECK(*is_null_check == std::optional<int>{0});
+
+  auto back = db.from<AllTypes>().where(ormcxx::col<&AllTypes::id>() == *id).one();
+  REQUIRE(back.has_value());
+  REQUIRE(back->has_value());
+  const auto& dst = **back;
+  CHECK(dst.flag == true);
+  CHECK(dst.ch == 'K');
+  CHECK(dst.i16 == -32000);
+  CHECK(dst.u32 == 4000000000u);
+  CHECK(dst.u64 == 9000000000000000000ULL);
+  CHECK(dst.score == doctest::Approx(98.75));
+  CHECK(dst.text.empty());
+  CHECK(dst.fixed_code == std::array<char, 6>{'A', 'B', 'C', 'D', 'E', 'F'});
+  CHECK(dst.raw_blob == src.raw_blob);
+  CHECK(dst.char_blob == src.char_blob);
+  CHECK(dst.biz_date == ormcxx::date{"2026-12-06"});
+  CHECK(dst.biz_time == ormcxx::time{"10:45:30"});
+  CHECK(dst.paid_at == ormcxx::datetime{"2026-12-06 10:45:30"});
+  CHECK(dst.created_at == ormcxx::timestamp{"2026-12-06 10:45:31"});
+  CHECK(dst.amount == ormcxx::decimal<12, 2>{"12345.67"});
+  CHECK(!dst.opt_int.has_value());
+
+  // uint64_t > INT64_MAX returns bind_failed cleanly
+  AllTypes overflow = src;
+  overflow.u64 = (std::numeric_limits<std::uint64_t>::max)();
+  auto ov_res = db.insert(overflow);
+  CHECK(!ov_res.has_value());
+  CHECK(ov_res.error().code == ormcxx::errc::bind_failed);
+
+  // NULL read into non-optional fails with type_conversion_failed
+  auto null_err = db.query<int>("SELECT opt_int FROM all_types WHERE id = ?", *id);
+  CHECK(!null_err.has_value());
+  CHECK(null_err.error().code == ormcxx::errc::type_conversion_failed);
+
+  // Column count mismatch fails cleanly
+  auto col_err = db.query<std::tuple<int, int>>("SELECT id FROM all_types");
+  CHECK(!col_err.has_value());
+  CHECK(col_err.error().code == ormcxx::errc::column_count_mismatch);
+}
+
+TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
+  using ormcxx::col;
+  using sqlite_entities::Order;
+  using sqlite_entities::Status;
+  using sqlite_entities::User;
+
+  ormcxx::db<ormcxx::sqlite> db;
+  REQUIRE(db.open(":memory:").has_value());
+  REQUIRE(db.create_table<User>().has_value());
+  REQUIRE(db.create_table<Order>().has_value());
+
+  // Empty table aggregate scalar returns std::nullopt cleanly
+  auto empty_sum =
+      db.select(ormcxx::sum(col<&Order::amount>())).from<Order>().scalar();
+  REQUIRE(empty_sum.has_value());
+  CHECK(!empty_sum->has_value());
+
+  auto empty_cnt = db.select(ormcxx::count()).from<Order>().scalar();
+  REQUIRE(empty_cnt.has_value());
+  CHECK(*empty_cnt == 0);
+
+  REQUIRE(db.insert(std::vector<User>{
+      {0, "alice", "alice@ex.com", 30, Status::Active},
+      {0, "bob", std::nullopt, 22, Status::Active},
+      {0, "charlie", "c@ex.com", 16, Status::Inactive},
+  }).has_value());
+  REQUIRE(db.insert(std::vector<Order>{
+      {0, 1, 100, "book"},
+      {0, 1, 250, "keyboard"},
+      {0, 2, 50, "mouse"},
+  }).has_value());
+
+  // where + in + like + order_by + limit + offset
+  auto adults = db.from<User>()
+                    .where(col<&User::age>() >= 18 &&
+                           col<&User::email>().is_not_null())
+                    .order_by(col<&User::age>().desc())
+                    .limit(10)
+                    .offset(0)
+                    .all();
+  REQUIRE(adults.has_value());
+  REQUIRE(adults->size() == 1);
+  CHECK(adults->front().name == "alice");
+
+  // Deferred param
+  auto by_param = db.from<User>()
+                      .where(col<&User::status>() == Status::Active &&
+                             col<&User::name>().param())
+                      .one("bob");
+  REQUIRE(by_param.has_value());
+  REQUIRE(by_param->has_value());
+  CHECK((*by_param)->id == 2);
+
+  // SQL injection safety check via literal quotes inside parameter
+  auto inj = db.from<User>()
+                 .where(col<&User::name>() == "bob' OR '1'='1")
+                 .all();
+  REQUIRE(inj.has_value());
+  CHECK(inj->empty());
+
+  // Join + group_by + having + aggregates
+  auto totals = db.select(col<&User::name>(), ormcxx::count(),
+                          ormcxx::sum(col<&Order::amount>()))
+                    .from<User>()
+                    .inner_join<Order>(col<&User::id>() == col<&Order::user_id>())
+                    .group_by(col<&User::name>())
+                    .having(ormcxx::sum(col<&Order::amount>()) > 100)
+                    .order_by(col<&User::name>().asc())
+                    .all();
+  REQUIRE(totals.has_value());
+  REQUIRE(totals->size() == 1);
+  CHECK(std::get<0>(totals->front()) == "alice");
+  CHECK(std::get<1>(totals->front()) == 2);
+  CHECK(std::get<2>(totals->front()) == std::optional<std::int64_t>{350});
+
+  // Nested entity structs inside tuple for JOIN query
+  auto joined_entities =
+      db.query<std::tuple<User, Order>>(
+          "SELECT u.id, u.name, u.email, u.age, u.status, "
+          "o.id, o.user_id, o.amount, o.item "
+          "FROM users u JOIN orders o ON u.id = o.user_id "
+          "WHERE o.amount >= ? ORDER BY o.id ASC",
+          100);
+  REQUIRE(joined_entities.has_value());
+  REQUIRE(joined_entities->size() == 2);
+  CHECK(std::get<0>(joined_entities->front()).name == "alice");
+  CHECK(std::get<1>(joined_entities->front()).item == "book");
+
+  // Fluent update & remove
+  auto upd_n = db.update<User>()
+                   .set(col<&User::age>(), 23)
+                   .set_null(col<&User::email>())
+                   .where(col<&User::name>() == "bob")
+                   .exec();
+  REQUIRE(upd_n.has_value());
+  CHECK(*upd_n == 1);
+
+  auto rem_n = db.remove<User>().where(col<&User::age>() < 18).exec();
+  REQUIRE(rem_n.has_value());
+  CHECK(*rem_n == 1);
+  CHECK(db.from<User>().count().value() == 2);
+
+  // Multi-statement raw execute
+  CHECK(db.execute("DELETE FROM orders; DELETE FROM users;").has_value());
+  CHECK(db.from<User>().count().value() == 0);
+}
+
+TEST_CASE("sqlite transactions and scoped RAII rollback") {
+  using sqlite_entities::Status;
+  using sqlite_entities::User;
+
+  ormcxx::db<ormcxx::sqlite> db;
+  REQUIRE(db.open(":memory:").has_value());
+  REQUIRE(db.create_table<User>().has_value());
+
+  // 1. Scoped transaction auto-rolls back when not committed
+  {
+    auto tx = db.begin_transaction();
+    REQUIRE(tx.has_value());
+    REQUIRE(db.insert(User{0, "temp", std::nullopt, 20, Status::Active})
+                .has_value());
+    CHECK(db.from<User>().count().value() == 1);
+  }
+  CHECK(db.from<User>().count().value() == 0);
+
+  // 2. Closure transaction commits on success and allows batch insert inside
+  auto tx_ok = db.transaction([&]() -> ormcxx::expected<std::uint64_t, ormcxx::error> {
+    return db.insert(std::vector<User>{
+        {0, "u1", std::nullopt, 20, Status::Active},
+        {0, "u2", std::nullopt, 21, Status::Active},
+    });
+  });
+  REQUIRE(tx_ok.has_value());
+  CHECK(*tx_ok == 2);
+  CHECK(db.from<User>().count().value() == 2);
+
+  // 3. Closure transaction rolls back on error
+  auto tx_err = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
+    REQUIRE(db.insert(User{0, "u3", std::nullopt, 22, Status::Active})
+                .has_value());
+    return ormcxx::make_error(ormcxx::errc::execute_failed, "abort");
+  });
+  CHECK(!tx_err.has_value());
+  CHECK(db.from<User>().count().value() == 2);
+}
+
+TEST_CASE("connection_pool concurrency and lifetime safety") {
+  using sqlite_entities::Status;
+  using sqlite_entities::User;
+
+  const auto tmp_path =
+      std::filesystem::temp_directory_path() / "ormcxx_pool_test.db";
+  std::filesystem::remove(tmp_path);
+
+  {
+    ormcxx::db<ormcxx::sqlite> setup;
+    REQUIRE(setup.open(tmp_path.string()).has_value());
+    REQUIRE(setup.execute("PRAGMA journal_mode=WAL;").has_value());
+    REQUIRE(setup.create_table<User>().has_value());
+  }
+
+  {
+    ormcxx::pool_options popts{
+        .min_size = 2,
+        .max_size = 4,
+        .acquire_timeout = std::chrono::milliseconds(3000),
+        .max_idle_time = std::chrono::seconds(60),
+        .validate_on_acquire = true,
+    };
+    ormcxx::connect_options copts{
+        .database = tmp_path.string(),
+        .timeout_seconds = 5,
+    };
+    ormcxx::connection_pool<ormcxx::sqlite> pool(popts, copts);
+    REQUIRE(pool.init().has_value());
+    CHECK(pool.size() == 2);
+    CHECK(pool.idle_count() == 2);
+
+    constexpr int kThreads = 8;
+    constexpr int kIters = 10;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t]() {
+        for (int i = 0; i < kIters; ++i) {
+          auto conn = pool.acquire();
+          if (!conn) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          const std::string uname =
+              "t" + std::to_string(t) + "_" + std::to_string(i);
+          auto ir = (*conn)->insert(
+              User{0, uname, std::nullopt, 20 + i, Status::Active});
+          if (!ir) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+    CHECK(failures.load() == 0);
+    CHECK(pool.size() <= 4);
+
+    auto verifier = pool.acquire();
+    REQUIRE(verifier.has_value());
+    CHECK((*verifier)->from<User>().count().value() == kThreads * kIters);
+  }
+
+  // Test pool exhaustion timeout and safe drop when pool outlived by lease
+  {
+    ormcxx::connection_pool<ormcxx::sqlite>::pooled_connection dangling_guard;
+    {
+      ormcxx::connection_pool<ormcxx::sqlite> tiny_pool(
+          ormcxx::pool_options{
+              .min_size = 1,
+              .max_size = 1,
+              .acquire_timeout = std::chrono::milliseconds(40),
+          },
+          ormcxx::connect_options{.database = tmp_path.string()});
+      REQUIRE(tiny_pool.init().has_value());
+
+      auto c1 = tiny_pool.acquire();
+      REQUIRE(c1.has_value());
+      auto c2 = tiny_pool.acquire();
+      CHECK(!c2.has_value());
+      CHECK(c2.error().code == ormcxx::errc::pool_exhausted);
+
+      dangling_guard = std::move(*c1);
+    }
+    // tiny_pool already destroyed; dangling_guard destructs safely afterward
+    CHECK(dangling_guard->is_open());
+  }
+
+  std::filesystem::remove(tmp_path);
+  std::filesystem::remove(tmp_path.string() + "-wal");
+  std::filesystem::remove(tmp_path.string() + "-shm");
+}

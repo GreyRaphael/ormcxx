@@ -161,4 +161,7 @@ if(ORMCXX_BUILD_TESTS)
     endfunction()
 
     ormcxx_add_test(test_core_sql tests/test_core_sql.cpp)
+    if(ORMCXX_ENABLE_SQLITE3)
+        ormcxx_add_test(test_sqlite tests/test_sqlite.cpp ormcxx::sqlite)
+    endif()
 endif()
