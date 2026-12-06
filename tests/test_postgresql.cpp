@@ -1,0 +1,186 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include <cstdlib>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "ormcxx/pool.hpp"
+#include "ormcxx/postgresql.hpp"
+
+namespace pg_entities {
+
+enum class Role : std::int16_t { User = 0, Admin = 1 };
+
+struct Account {
+  std::int64_t id{};
+  std::string name;
+  std::optional<std::string> email;
+  bool active{true};
+  Role role{Role::User};
+  ormcxx::decimal<12, 2> balance{"0.00"};
+  ormcxx::blob payload{};
+  ormcxx::date created_date{"2026-12-06"};
+};
+
+struct Ledger {
+  std::int64_t id{};
+  std::int64_t account_id{};
+  std::int64_t amount{};
+};
+
+}  // namespace pg_entities
+
+template <>
+struct refl::meta_config<pg_entities::Account> {
+  static constexpr std::string_view name = "ormcxx_test_accounts";
+  static constexpr auto fields = std::tuple{
+      refl::field<&pg_entities::Account::id>(ormcxx::primary_key,
+                                             ormcxx::auto_increment),
+      refl::field<&pg_entities::Account::name>(
+          ormcxx::not_null, ormcxx::unique, ormcxx::varchar<64>),
+      refl::field<&pg_entities::Account::email>(ormcxx::varchar<128>),
+      refl::field<&pg_entities::Account::active>(ormcxx::not_null),
+      refl::field<&pg_entities::Account::role>(ormcxx::not_null),
+      refl::field<&pg_entities::Account::balance>(ormcxx::not_null),
+      refl::field<&pg_entities::Account::payload>(),
+      refl::field<&pg_entities::Account::created_date>(ormcxx::not_null),
+  };
+};
+
+template <>
+struct refl::meta_config<pg_entities::Ledger> {
+  static constexpr std::string_view name = "ormcxx_test_ledgers";
+  static constexpr auto fields = std::tuple{
+      refl::field<&pg_entities::Ledger::id>(ormcxx::primary_key,
+                                            ormcxx::auto_increment),
+      refl::field<&pg_entities::Ledger::account_id>(ormcxx::not_null),
+      refl::field<&pg_entities::Ledger::amount>(ormcxx::not_null),
+  };
+};
+
+namespace {
+
+std::optional<ormcxx::connect_options> load_pg_options() {
+  const char* host = std::getenv("ORMCXX_PG_HOST");
+  const char* db = std::getenv("ORMCXX_PG_DB");
+  if (!host && !db) {
+    return std::nullopt;
+  }
+  ormcxx::connect_options opts;
+  opts.host = host ? host : "127.0.0.1";
+  if (const char* u = std::getenv("ORMCXX_PG_USER")) {
+    opts.user = u;
+  }
+  else {
+    opts.user = "postgres";
+  }
+  if (const char* p = std::getenv("ORMCXX_PG_PASS")) {
+    opts.password = p;
+  }
+  opts.database = db ? db : "ormcxx_test";
+  if (const char* port = std::getenv("ORMCXX_PG_PORT")) {
+    opts.port = static_cast<std::uint16_t>(std::atoi(port));
+  }
+  else {
+    opts.port = 5432;
+  }
+  return opts;
+}
+
+}  // namespace
+
+TEST_CASE("postgresql compile-time concept conformance") {
+  static_assert(ormcxx::db_backend<ormcxx::postgresql>);
+  static_assert(ormcxx::postgresql::dialect_v ==
+                ormcxx::dialect_kind::postgresql);
+  ormcxx::db<ormcxx::postgresql> db;
+  CHECK(!db.is_open());
+  auto ping_res = db.ping();
+  CHECK(!ping_res.has_value());
+  CHECK(ping_res.error().code == ormcxx::errc::not_connected);
+}
+
+TEST_CASE("postgresql end-to-end integration") {
+  auto opts = load_pg_options();
+  if (!opts) {
+    MESSAGE("ORMCXX_PG_HOST / ORMCXX_PG_DB not set; skipping live PostgreSQL test");
+    return;
+  }
+
+  using ormcxx::col;
+  using pg_entities::Account;
+  using pg_entities::Ledger;
+  using pg_entities::Role;
+
+  ormcxx::db<ormcxx::postgresql> db;
+  REQUIRE(db.open(*opts).has_value());
+  REQUIRE(db.ping().has_value());
+
+  REQUIRE(db.drop_table<Ledger>().has_value());
+  REQUIRE(db.drop_table<Account>().has_value());
+  REQUIRE(db.create_table<Account>().has_value());
+  REQUIRE(db.create_table<Ledger>().has_value());
+
+  const ormcxx::blob sample_blob{std::byte{0x00}, std::byte{0x7F},
+                                 std::byte{0xFF}};
+  auto id1 = db.insert_id(Account{0, "alice", "alice@ex.com", true, Role::Admin,
+                                  "123.45", sample_blob, "2026-12-06"});
+  REQUIRE(id1.has_value());
+  CHECK(*id1 > 0);
+
+  REQUIRE(db.insert(std::vector<Account>{
+      {0, "bob", std::nullopt, false, Role::User, "50.00", {}, "2026-12-06"},
+  }).has_value());
+
+  REQUIRE(db.upsert(Account{*id1, "alice", "new@ex.com", true, Role::Admin,
+                            "200.00", sample_blob, "2026-12-06"})
+              .has_value());
+
+  Account partial{*id1, "ignored", std::nullopt, true, Role::User, "999.99", {},
+                  "2026-12-06"};
+  REQUIRE(db.update<&Account::balance>(partial).has_value());
+
+  auto fetched =
+      db.from<Account>().where(col<&Account::id>() == *id1).one();
+  REQUIRE(fetched.has_value());
+  REQUIRE(fetched->has_value());
+  CHECK((*fetched)->name == "alice");
+  CHECK((*fetched)->active == true);
+  CHECK((*fetched)->balance == ormcxx::decimal<12, 2>{"999.99"});
+  CHECK((*fetched)->payload == sample_blob);
+
+  REQUIRE(db.insert(Ledger{0, *id1, 300}).has_value());
+  auto joined = db.select(col<&Account::name>(), ormcxx::sum(col<&Ledger::amount>()))
+                    .from<Account>()
+                    .inner_join<Ledger>(col<&Account::id>() ==
+                                        col<&Ledger::account_id>())
+                    .group_by(col<&Account::name>())
+                    .all();
+  REQUIRE(joined.has_value());
+  REQUIRE(joined->size() == 1);
+  CHECK(std::get<0>(joined->front()) == "alice");
+  CHECK(std::get<1>(joined->front()) == std::optional<std::int64_t>{300});
+
+  auto tx_res = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
+    REQUIRE(db.execute("DELETE FROM ormcxx_test_ledgers WHERE account_id = ?",
+                       *id1)
+                .has_value());
+    return ormcxx::make_error(ormcxx::errc::execute_failed, "rollback check");
+  });
+  CHECK(!tx_res.has_value());
+  CHECK(db.from<Ledger>().count().value() == 1);
+
+  ormcxx::connection_pool<ormcxx::postgresql> pool(
+      ormcxx::pool_options{.min_size = 1, .max_size = 2}, *opts);
+  REQUIRE(pool.init().has_value());
+  auto conn = pool.acquire();
+  REQUIRE(conn.has_value());
+  CHECK((*conn)->from<Account>().count().value() == 2);
+
+  REQUIRE(db.drop_table<Ledger>().has_value());
+  REQUIRE(db.drop_table<Account>().has_value());
+}

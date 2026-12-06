@@ -1,0 +1,618 @@
+#pragma once
+
+#if __has_include(<libpq-fe.h>)
+#  include <libpq-fe.h>
+#elif __has_include(<postgresql/libpq-fe.h>)
+#  include <postgresql/libpq-fe.h>
+#else
+#  error "PostgreSQL <libpq-fe.h> header not found"
+#endif
+
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "ormcxx/db.hpp"
+#include "ormcxx/dialect.hpp"
+#include "ormcxx/error.hpp"
+#include "ormcxx/expected.hpp"
+#include "ormcxx/types.hpp"
+
+namespace ormcxx {
+
+namespace detail {
+
+class pg_row_reader {
+ public:
+  pg_row_reader(PGresult* res, int row) noexcept
+      : res_(res),
+        row_(row),
+        col_count_(static_cast<std::size_t>(PQnfields(res))) {}
+
+  [[nodiscard]] std::size_t column_count() const noexcept { return col_count_; }
+
+  [[nodiscard]] bool is_null(std::size_t col) const noexcept {
+    if (col >= col_count_) {
+      return true;
+    }
+    return PQgetisnull(res_, row_, static_cast<int>(col)) != 0;
+  }
+
+  [[nodiscard]] expected<bool, error> get_bool(std::size_t col) const {
+    if (col >= col_count_) {
+      return make_error(errc::fetch_failed, "column index out of range");
+    }
+    const auto sv = field_view(col);
+    if (sv == "t" || sv == "T" || sv == "true" || sv == "TRUE" ||
+        sv == "1" || sv == "y" || sv == "yes" || sv == "on") {
+      return true;
+    }
+    if (sv == "f" || sv == "F" || sv == "false" || sv == "FALSE" ||
+        sv == "0" || sv == "n" || sv == "no" || sv == "off") {
+      return false;
+    }
+    return make_error(errc::type_conversion_failed,
+                      "cannot convert PostgreSQL value to bool");
+  }
+
+  [[nodiscard]] expected<std::int64_t, error> get_i64(std::size_t col) const {
+    if (col >= col_count_) {
+      return make_error(errc::fetch_failed, "column index out of range");
+    }
+    return parse_num<std::int64_t>(field_view(col),
+                                   "cannot convert PostgreSQL text to int64");
+  }
+
+  [[nodiscard]] expected<std::uint64_t, error> get_u64(std::size_t col) const {
+    if (col >= col_count_) {
+      return make_error(errc::fetch_failed, "column index out of range");
+    }
+    return parse_num<std::uint64_t>(field_view(col),
+                                    "cannot convert PostgreSQL text to uint64");
+  }
+
+  [[nodiscard]] expected<double, error> get_double(std::size_t col) const {
+    if (col >= col_count_) {
+      return make_error(errc::fetch_failed, "column index out of range");
+    }
+    return parse_num<double>(field_view(col),
+                             "cannot convert PostgreSQL text to double");
+  }
+
+  [[nodiscard]] expected<std::string, error> get_string(std::size_t col) const {
+    if (col >= col_count_) {
+      return make_error(errc::fetch_failed, "column index out of range");
+    }
+    const auto sv = field_view(col);
+    return std::string(sv.data(), sv.size());
+  }
+
+  [[nodiscard]] expected<blob, error> get_blob(std::size_t col) const {
+    if (col >= col_count_) {
+      return make_error(errc::fetch_failed, "column index out of range");
+    }
+    const int c = static_cast<int>(col);
+    const auto sv = field_view(col);
+    if (PQfformat(res_, c) == 0 && sv.size() >= 2 && sv[0] == '\\' &&
+        (sv[1] == 'x' || sv[1] == 'X')) {
+      const std::string_view hex = sv.substr(2);
+      if (hex.size() % 2 != 0) {
+        return make_error(errc::type_conversion_failed,
+                          "invalid PostgreSQL bytea hex length");
+      }
+      blob out;
+      out.reserve(hex.size() / 2);
+      for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = hex_nibble(hex[i]);
+        const int lo = hex_nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) {
+          return make_error(errc::type_conversion_failed,
+                            "invalid hex digit in PostgreSQL bytea");
+        }
+        out.push_back(static_cast<std::byte>((hi << 4) | lo));
+      }
+      return out;
+    }
+
+    blob out(sv.size());
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+      out[i] = static_cast<std::byte>(sv[i]);
+    }
+    return out;
+  }
+
+ private:
+  [[nodiscard]] std::string_view field_view(std::size_t col) const noexcept {
+    const int c = static_cast<int>(col);
+    const char* ptr = PQgetvalue(res_, row_, c);
+    const int len = PQgetlength(res_, row_, c);
+    if (!ptr || len <= 0) {
+      return {};
+    }
+    return std::string_view(ptr, static_cast<std::size_t>(len));
+  }
+
+  [[nodiscard]] static constexpr int hex_nibble(char c) noexcept {
+    if (c >= '0' && c <= '9') {
+      return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+      return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+      return c - 'A' + 10;
+    }
+    return -1;
+  }
+
+  template <typename Num>
+  [[nodiscard]] static expected<Num, error> parse_num(std::string_view sv,
+                                                      const char* msg) {
+    Num val{};
+    const char* begin = sv.data();
+    const char* end = sv.data() + sv.size();
+    auto [ptr, ec] = std::from_chars(begin, end, val);
+    if (ec != std::errc{} || ptr != end) {
+      return make_error(errc::type_conversion_failed, msg);
+    }
+    return val;
+  }
+
+  PGresult* res_{nullptr};
+  int row_{0};
+  std::size_t col_count_{0};
+};
+
+}  // namespace detail
+
+class postgresql {
+ public:
+  static constexpr dialect_kind dialect_v = dialect_kind::postgresql;
+
+  postgresql() = default;
+
+  ~postgresql() { close(); }
+
+  postgresql(const postgresql&) = delete;
+  postgresql& operator=(const postgresql&) = delete;
+
+  postgresql(postgresql&& other) noexcept
+      : conn_(std::exchange(other.conn_, nullptr)) {}
+
+  postgresql& operator=(postgresql&& other) noexcept {
+    if (this != &other) {
+      close();
+      conn_ = std::exchange(other.conn_, nullptr);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] expected<void, error> open(const connect_options& opts) {
+    close();
+
+    std::vector<const char*> keys;
+    std::vector<const char*> vals;
+    std::string port_str;
+    std::string timeout_str;
+
+    auto add_kv = [&](const char* k, const char* v) {
+      keys.push_back(k);
+      vals.push_back(v);
+    };
+
+    if (!opts.host.empty()) {
+      add_kv("host", opts.host.c_str());
+    }
+    if (!opts.user.empty()) {
+      add_kv("user", opts.user.c_str());
+    }
+    if (!opts.password.empty()) {
+      add_kv("password", opts.password.c_str());
+    }
+    if (!opts.database.empty()) {
+      add_kv("dbname", opts.database.c_str());
+    }
+    if (opts.port > 0) {
+      port_str = format_uint(opts.port);
+      add_kv("port", port_str.c_str());
+    }
+    if (opts.timeout_seconds > 0) {
+      timeout_str = format_int(opts.timeout_seconds);
+      add_kv("connect_timeout", timeout_str.c_str());
+    }
+    if (!opts.charset.empty()) {
+      if (opts.charset == "utf8mb4" || opts.charset == "utf8" ||
+          opts.charset == "utf-8" || opts.charset == "UTF-8") {
+        add_kv("client_encoding", "UTF8");
+      }
+      else {
+        add_kv("client_encoding", opts.charset.c_str());
+      }
+    }
+    keys.push_back(nullptr);
+    vals.push_back(nullptr);
+
+    PGconn* raw = PQconnectdbParams(keys.data(), vals.data(), 0);
+    if (!raw || PQstatus(raw) != CONNECTION_OK) {
+      std::string msg =
+          raw ? std::string(PQerrorMessage(raw)) : "PQconnectdbParams failed";
+      if (raw) {
+        PQfinish(raw);
+      }
+      return make_error(errc::connection_failed, std::move(msg));
+    }
+
+    conn_ = raw;
+    return {};
+  }
+
+  void close() noexcept {
+    if (conn_) {
+      PQfinish(conn_);
+      conn_ = nullptr;
+    }
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return conn_ != nullptr; }
+
+  [[nodiscard]] expected<void, error> ping() {
+    if (!conn_) {
+      return make_error(errc::not_connected,
+                        "postgresql connection is not open");
+    }
+    if (PQstatus(conn_) != CONNECTION_OK) {
+      return make_conn_error(errc::backend_error, "SELECT 1");
+    }
+    PGresult* res = PQexec(conn_, "SELECT 1");
+    result_guard guard{res};
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+      return make_result_error(res, errc::backend_error, "SELECT 1");
+    }
+    return {};
+  }
+
+  [[nodiscard]] expected<void, error> begin() { return exec_tx("BEGIN"); }
+  [[nodiscard]] expected<void, error> commit() { return exec_tx("COMMIT"); }
+  [[nodiscard]] expected<void, error> rollback() { return exec_tx("ROLLBACK"); }
+
+  [[nodiscard]] expected<std::uint64_t, error> execute(
+      std::string_view sql, std::span<const sql_value> params) {
+    if (!conn_) {
+      return make_error(errc::not_connected,
+                        "postgresql connection is not open");
+    }
+    const std::string sql_str(sql);
+    if (params.empty()) {
+      PGresult* res = PQexec(conn_, sql_str.c_str());
+      result_guard guard{res};
+      return check_command_tuples(res, errc::execute_failed, sql);
+    }
+
+    prepared_params bound;
+    auto bind_res = build_params(params, bound, sql);
+    if (!bind_res) {
+      return unexpected<error>(std::move(bind_res).error());
+    }
+
+    PGresult* res = PQexecParams(
+        conn_, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
+        bound.values.data(), bound.lengths.data(), bound.formats.data(), 0);
+    result_guard guard{res};
+    return check_command_tuples(res, errc::execute_failed, sql);
+  }
+
+  [[nodiscard]] expected<std::int64_t, error> execute_insert_id(
+      std::string_view sql, std::span<const sql_value> params) {
+    if (!conn_) {
+      return make_error(errc::not_connected,
+                        "postgresql connection is not open");
+    }
+    const std::string sql_str(sql);
+    prepared_params bound;
+    auto bind_res = build_params(params, bound, sql);
+    if (!bind_res) {
+      return unexpected<error>(std::move(bind_res).error());
+    }
+
+    PGresult* res = PQexecParams(
+        conn_, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
+        params.empty() ? nullptr : bound.values.data(),
+        params.empty() ? nullptr : bound.lengths.data(),
+        params.empty() ? nullptr : bound.formats.data(), 0);
+    result_guard guard{res};
+    if (!res) {
+      return make_conn_error(errc::execute_failed, sql);
+    }
+
+    const ExecStatusType st = PQresultStatus(res);
+    if (st == PGRES_TUPLES_OK) {
+      if (PQntuples(res) <= 0 || PQnfields(res) <= 0 ||
+          PQgetisnull(res, 0, 0) != 0) {
+        return make_error(errc::fetch_failed,
+                          "PostgreSQL RETURNING returned no id", 0, sql_str);
+      }
+      const char* ptr = PQgetvalue(res, 0, 0);
+      const int len = PQgetlength(res, 0, 0);
+      std::int64_t id = 0;
+      auto [p, ec] = std::from_chars(ptr, ptr + len, id);
+      if (ec != std::errc{} || p != ptr + len) {
+        return make_error(errc::type_conversion_failed,
+                          "cannot parse PostgreSQL RETURNING id", 0, sql_str);
+      }
+      return id;
+    }
+    if (st == PGRES_COMMAND_OK) {
+      return std::int64_t{0};
+    }
+    return make_result_error(res, errc::execute_failed, sql);
+  }
+
+  [[nodiscard]] expected<std::uint64_t, error> execute_batch(
+      std::string_view sql,
+      std::span<const std::vector<sql_value>> batch_params) {
+    if (!conn_) {
+      return make_error(errc::not_connected,
+                        "postgresql connection is not open");
+    }
+    if (batch_params.empty()) {
+      return std::uint64_t{0};
+    }
+
+    const std::string sql_str(sql);
+    PGresult* prep = PQprepare(conn_, "", sql_str.c_str(), 0, nullptr);
+    result_guard prep_guard{prep};
+    if (!prep || PQresultStatus(prep) != PGRES_COMMAND_OK) {
+      return make_result_error(prep, errc::prepare_failed, sql);
+    }
+
+    const bool started_tx = (PQtransactionStatus(conn_) == PQTRANS_IDLE);
+    if (started_tx) {
+      auto br = begin();
+      if (!br) {
+        return unexpected<error>(std::move(br).error());
+      }
+    }
+
+    std::uint64_t total_affected = 0;
+    for (const auto& row_params : batch_params) {
+      prepared_params bound;
+      auto bind_res = build_params(row_params, bound, sql);
+      if (!bind_res) {
+        if (started_tx) {
+          (void)rollback();
+        }
+        return unexpected<error>(std::move(bind_res).error());
+      }
+
+      PGresult* res = PQexecPrepared(
+          conn_, "", static_cast<int>(row_params.size()),
+          row_params.empty() ? nullptr : bound.values.data(),
+          row_params.empty() ? nullptr : bound.lengths.data(),
+          row_params.empty() ? nullptr : bound.formats.data(), 0);
+      result_guard res_guard{res};
+      auto cnt_res = check_command_tuples(res, errc::execute_failed, sql);
+      if (!cnt_res) {
+        if (started_tx) {
+          (void)rollback();
+        }
+        return cnt_res;
+      }
+      total_affected += *cnt_res;
+    }
+
+    if (started_tx) {
+      auto cr = commit();
+      if (!cr) {
+        (void)rollback();
+        return unexpected<error>(std::move(cr).error());
+      }
+    }
+    return total_affected;
+  }
+
+  template <typename RowCallback>
+  [[nodiscard]] expected<void, error> query_rows(
+      std::string_view sql, std::span<const sql_value> params,
+      RowCallback&& on_row) {
+    if (!conn_) {
+      return make_error(errc::not_connected,
+                        "postgresql connection is not open");
+    }
+    const std::string sql_str(sql);
+    prepared_params bound;
+    auto bind_res = build_params(params, bound, sql);
+    if (!bind_res) {
+      return bind_res;
+    }
+
+    PGresult* res = PQexecParams(
+        conn_, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
+        params.empty() ? nullptr : bound.values.data(),
+        params.empty() ? nullptr : bound.lengths.data(),
+        params.empty() ? nullptr : bound.formats.data(), 0);
+    result_guard guard{res};
+    if (!res) {
+      return make_conn_error(errc::fetch_failed, sql);
+    }
+
+    const ExecStatusType st = PQresultStatus(res);
+    if (st == PGRES_COMMAND_OK) {
+      return {};
+    }
+    if (st != PGRES_TUPLES_OK) {
+      return make_result_error(res, errc::fetch_failed, sql);
+    }
+
+    const int ntuples = PQntuples(res);
+    for (int row = 0; row < ntuples; ++row) {
+      detail::pg_row_reader reader(res, row);
+      auto rr = on_row(reader);
+      if (!rr) {
+        return rr;
+      }
+    }
+    return {};
+  }
+
+ private:
+  struct result_guard {
+    PGresult* res{nullptr};
+    ~result_guard() {
+      if (res) {
+        PQclear(res);
+      }
+    }
+  };
+
+  struct prepared_params {
+    std::deque<std::string> text_storage;
+    std::deque<blob> blob_storage;
+    std::vector<const char*> values;
+    std::vector<int> lengths;
+    std::vector<int> formats;
+  };
+
+  [[nodiscard]] static std::string format_int(int v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    return ec == std::errc{} ? std::string(buf, ptr) : std::string{};
+  }
+
+  [[nodiscard]] static std::string format_uint(std::size_t v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    return ec == std::errc{} ? std::string(buf, ptr) : std::string{};
+  }
+
+  [[nodiscard]] unexpected<error> make_conn_error(errc code,
+                                                  std::string_view sql) const {
+    const char* msg = conn_ ? PQerrorMessage(conn_) : "postgresql error";
+    return make_error(code, msg ? std::string(msg) : std::string{}, 0,
+                      std::string(sql));
+  }
+
+  [[nodiscard]] unexpected<error> make_result_error(
+      PGresult* res, errc code, std::string_view sql) const {
+    if (!res) {
+      return make_conn_error(code, sql);
+    }
+    const char* msg = PQresultErrorMessage(res);
+    return make_error(code, msg ? std::string(msg) : std::string{},
+                      static_cast<int>(PQresultStatus(res)), std::string(sql));
+  }
+
+  [[nodiscard]] expected<void, error> exec_tx(const char* sql) {
+    if (!conn_) {
+      return make_error(errc::not_connected,
+                        "postgresql connection is not open");
+    }
+    PGresult* res = PQexec(conn_, sql);
+    result_guard guard{res};
+    if (!res || PQresultStatus(res) != PGRES_COMMAND_OK) {
+      return make_result_error(res, errc::transaction_failed, sql);
+    }
+    return {};
+  }
+
+  [[nodiscard]] expected<std::uint64_t, error> check_command_tuples(
+      PGresult* res, errc err_code, std::string_view sql) const {
+    if (!res) {
+      return make_conn_error(err_code, sql);
+    }
+    const ExecStatusType st = PQresultStatus(res);
+    if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
+      return make_result_error(res, err_code, sql);
+    }
+    const char* tuples = PQcmdTuples(res);
+    if (!tuples || tuples[0] == '\0') {
+      return std::uint64_t{0};
+    }
+    std::uint64_t affected = 0;
+    const std::size_t len = std::char_traits<char>::length(tuples);
+    auto [ptr, ec] = std::from_chars(tuples, tuples + len, affected);
+    if (ec != std::errc{} || ptr != tuples + len) {
+      return std::uint64_t{0};
+    }
+    return affected;
+  }
+
+  [[nodiscard]] expected<void, error> build_params(
+      std::span<const sql_value> params, prepared_params& out,
+      std::string_view sql) const {
+    if (params.size() >
+        static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+      return make_error(errc::bind_failed,
+                        "parameter count exceeds int max", 0,
+                        std::string(sql));
+    }
+
+    out.values.assign(params.size(), nullptr);
+    out.lengths.assign(params.size(), 0);
+    out.formats.assign(params.size(), 0);
+
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      bool err = false;
+      std::visit(
+          [&](const auto& val) {
+            using V = std::remove_cvref_t<decltype(val)>;
+            if constexpr (std::same_as<V, std::monostate>) {
+              out.values[i] = nullptr;
+            }
+            else if constexpr (std::same_as<V, bool>) {
+              out.values[i] = val ? "true" : "false";
+            }
+            else if constexpr (std::same_as<V, std::int64_t> ||
+                               std::same_as<V, std::uint64_t> ||
+                               std::same_as<V, double>) {
+              char buf[64];
+              auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+              if (ec != std::errc{}) {
+                err = true;
+                return;
+              }
+              out.text_storage.emplace_back(buf, ptr);
+              out.values[i] = out.text_storage.back().c_str();
+            }
+            else if constexpr (std::same_as<V, std::string>) {
+              out.text_storage.push_back(val);
+              out.values[i] = out.text_storage.back().c_str();
+            }
+            else if constexpr (std::same_as<V, blob>) {
+              if (val.size() >
+                  static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+                err = true;
+                return;
+              }
+              out.blob_storage.push_back(val);
+              const auto& stored = out.blob_storage.back();
+              out.formats[i] = 1;
+              out.lengths[i] = static_cast<int>(stored.size());
+              out.values[i] = stored.empty()
+                                  ? ""
+                                  : reinterpret_cast<const char*>(stored.data());
+            }
+          },
+          params[i]);
+
+      if (err) {
+        return make_error(errc::bind_failed,
+                          "failed to encode PostgreSQL parameter", 0,
+                          std::string(sql));
+      }
+    }
+
+    return {};
+  }
+
+  PGconn* conn_{nullptr};
+};
+
+}  // namespace ormcxx
