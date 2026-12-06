@@ -214,7 +214,7 @@ TEST_CASE("expected and error behavior") {
   auto visit_res = refl::for_each_field(
       log, [&](const auto&, auto info) -> ormcxx::expected<void, ormcxx::error> {
         ++visited;
-        if (decltype(info)::index == 1) {
+        if constexpr (decltype(info)::index == 1) {
           return ormcxx::make_error(ormcxx::errc::bind_failed, "stop");
         }
         return {};

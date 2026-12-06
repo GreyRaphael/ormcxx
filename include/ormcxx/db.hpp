@@ -313,12 +313,14 @@ template <entity_type T>
                  (d == dialect_kind::mysql ? meta_t::non_pk_column_count : 0));
   refl::for_each_field(
       obj, [&](const auto& field) { params.push_back(to_sql_value(field)); });
-  if (d == dialect_kind::mysql && meta_t::non_pk_column_count > 0) {
-    [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      (params.push_back(
-           to_sql_value(refl::get<meta_t::non_pk_column_indices[Is]>(obj))),
-       ...);
-    }(std::make_index_sequence<meta_t::non_pk_column_count>{});
+  if constexpr (meta_t::non_pk_column_count > 0) {
+    if (d == dialect_kind::mysql) {
+      [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+        (params.push_back(
+             to_sql_value(refl::get<meta_t::non_pk_column_indices[Is]>(obj))),
+         ...);
+      }(std::make_index_sequence<meta_t::non_pk_column_count>{});
+    }
   }
   return params;
 }

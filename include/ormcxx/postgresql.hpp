@@ -367,18 +367,22 @@ class postgresql {
     }
 
     const std::string sql_str(sql);
-    PGresult* prep = PQprepare(conn_, "", sql_str.c_str(), 0, nullptr);
-    result_guard prep_guard{prep};
-    if (!prep || PQresultStatus(prep) != PGRES_COMMAND_OK) {
-      return make_result_error(prep, errc::prepare_failed, sql);
-    }
-
     const bool started_tx = (PQtransactionStatus(conn_) == PQTRANS_IDLE);
     if (started_tx) {
       auto br = begin();
       if (!br) {
         return unexpected<error>(std::move(br).error());
       }
+    }
+
+    PGresult* prep = PQprepare(conn_, "", sql_str.c_str(), 0, nullptr);
+    result_guard prep_guard{prep};
+    if (!prep || PQresultStatus(prep) != PGRES_COMMAND_OK) {
+      auto err = make_result_error(prep, errc::prepare_failed, sql);
+      if (started_tx) {
+        (void)rollback();
+      }
+      return err;
     }
 
     std::uint64_t total_affected = 0;

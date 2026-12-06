@@ -104,6 +104,14 @@ TEST_CASE("postgresql compile-time concept conformance") {
   CHECK(ping_res.error().code == ormcxx::errc::not_connected);
 }
 
+#define ORMCXX_REQUIRE_OK(res_expr)                                          \
+  do {                                                                       \
+    auto _ormcxx_res = (res_expr);                                           \
+    if (!_ormcxx_res.has_value()) {                                          \
+      FAIL(_ormcxx_res.error().describe());                                  \
+    }                                                                        \
+  } while (false)
+
 TEST_CASE("postgresql end-to-end integration") {
   auto opts = load_pg_options();
   if (!opts) {
@@ -117,35 +125,37 @@ TEST_CASE("postgresql end-to-end integration") {
   using pg_entities::Role;
 
   ormcxx::db<ormcxx::postgresql> db;
-  REQUIRE(db.open(*opts).has_value());
-  REQUIRE(db.ping().has_value());
+  ORMCXX_REQUIRE_OK(db.open(*opts));
+  ORMCXX_REQUIRE_OK(db.ping());
 
-  REQUIRE(db.drop_table<Ledger>().has_value());
-  REQUIRE(db.drop_table<Account>().has_value());
-  REQUIRE(db.create_table<Account>().has_value());
-  REQUIRE(db.create_table<Ledger>().has_value());
+  ORMCXX_REQUIRE_OK(db.drop_table<Ledger>());
+  ORMCXX_REQUIRE_OK(db.drop_table<Account>());
+  ORMCXX_REQUIRE_OK(db.create_table<Account>());
+  ORMCXX_REQUIRE_OK(db.create_table<Ledger>());
 
   const ormcxx::blob sample_blob{std::byte{0x00}, std::byte{0x7F},
                                  std::byte{0xFF}};
   auto id1 = db.insert_id(Account{0, "alice", "alice@ex.com", true, Role::Admin,
                                   "123.45", sample_blob, "2026-12-06"});
+  INFO((id1 ? "" : id1.error().describe()));
   REQUIRE(id1.has_value());
   CHECK(*id1 > 0);
 
-  REQUIRE(db.insert(std::vector<Account>{
+  ORMCXX_REQUIRE_OK(db.insert(std::vector<Account>{
       {0, "bob", std::nullopt, false, Role::User, "50.00", {}, "2026-12-06"},
-  }).has_value());
+  }));
 
-  REQUIRE(db.upsert(Account{*id1, "alice", "new@ex.com", true, Role::Admin,
-                            "200.00", sample_blob, "2026-12-06"})
-              .has_value());
+  ORMCXX_REQUIRE_OK(db.upsert(Account{*id1, "alice", "new@ex.com", true,
+                                      Role::Admin, "200.00", sample_blob,
+                                      "2026-12-06"}));
 
   Account partial{*id1, "ignored", std::nullopt, true, Role::User, "999.99", {},
                   "2026-12-06"};
-  REQUIRE(db.update<&Account::balance>(partial).has_value());
+  ORMCXX_REQUIRE_OK(db.update<&Account::balance>(partial));
 
   auto fetched =
       db.from<Account>().where(col<&Account::id>() == *id1).one();
+  INFO((fetched ? "" : fetched.error().describe()));
   REQUIRE(fetched.has_value());
   REQUIRE(fetched->has_value());
   CHECK((*fetched)->name == "alice");
@@ -153,22 +163,22 @@ TEST_CASE("postgresql end-to-end integration") {
   CHECK((*fetched)->balance == ormcxx::decimal<12, 2>{"999.99"});
   CHECK((*fetched)->payload == sample_blob);
 
-  REQUIRE(db.insert(Ledger{0, *id1, 300}).has_value());
+  ORMCXX_REQUIRE_OK(db.insert(Ledger{0, *id1, 300}));
   auto joined = db.select(col<&Account::name>(), ormcxx::sum(col<&Ledger::amount>()))
                     .from<Account>()
                     .inner_join<Ledger>(col<&Account::id>() ==
                                         col<&Ledger::account_id>())
                     .group_by(col<&Account::name>())
                     .all();
+  INFO((joined ? "" : joined.error().describe()));
   REQUIRE(joined.has_value());
   REQUIRE(joined->size() == 1);
   CHECK(std::get<0>(joined->front()) == "alice");
   CHECK(std::get<1>(joined->front()) == std::optional<std::int64_t>{300});
 
   auto tx_res = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
-    REQUIRE(db.execute("DELETE FROM ormcxx_test_ledgers WHERE account_id = ?",
-                       *id1)
-                .has_value());
+    ORMCXX_REQUIRE_OK(
+        db.execute("DELETE FROM ormcxx_test_ledgers WHERE account_id = ?", *id1));
     return ormcxx::make_error(ormcxx::errc::execute_failed, "rollback check");
   });
   CHECK(!tx_res.has_value());
@@ -176,11 +186,12 @@ TEST_CASE("postgresql end-to-end integration") {
 
   ormcxx::connection_pool<ormcxx::postgresql> pool(
       ormcxx::pool_options{.min_size = 1, .max_size = 2}, *opts);
-  REQUIRE(pool.init().has_value());
+  ORMCXX_REQUIRE_OK(pool.init());
   auto conn = pool.acquire();
+  INFO((conn ? "" : conn.error().describe()));
   REQUIRE(conn.has_value());
   CHECK((*conn)->from<Account>().count().value() == 2);
 
-  REQUIRE(db.drop_table<Ledger>().has_value());
-  REQUIRE(db.drop_table<Account>().has_value());
+  ORMCXX_REQUIRE_OK(db.drop_table<Ledger>());
+  ORMCXX_REQUIRE_OK(db.drop_table<Account>());
 }

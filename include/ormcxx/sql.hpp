@@ -752,7 +752,7 @@ template <entity_type T>
         d, col_t::varchar_length, col_t::is_primary_key || col_t::is_unique,
         col_t::is_auto_increment));
 
-    if (col_t::is_auto_increment) {
+    if constexpr (col_t::is_auto_increment) {
       if (d == dialect_kind::sqlite) {
         sql.append(" PRIMARY KEY AUTOINCREMENT");
         inline_pk = true;
@@ -764,29 +764,31 @@ template <entity_type T>
         sql.append(" NOT NULL");
       }
     }
-    else if (col_t::is_not_null) {
+    else if constexpr (col_t::is_not_null) {
       sql.append(" NOT NULL");
     }
 
-    if (col_t::is_unique) {
+    if constexpr (col_t::is_unique) {
       sql.append(" UNIQUE");
     }
 
-    if (col_t::has_default) {
+    if constexpr (col_t::has_default) {
       sql.append(" DEFAULT ").append(col_t::default_value);
     }
   });
 
-  if (!inline_pk && meta_t::has_primary_key) {
-    sql.append(", PRIMARY KEY (");
-    for (std::size_t i = 0; i < meta_t::primary_key_count; ++i) {
-      if (i > 0) {
-        sql.append(", ");
+  if constexpr (meta_t::has_primary_key) {
+    if (!inline_pk) {
+      sql.append(", PRIMARY KEY (");
+      for (std::size_t i = 0; i < meta_t::primary_key_count; ++i) {
+        if (i > 0) {
+          sql.append(", ");
+        }
+        sql.append(quote_ident(
+            d, meta_t::column_names[meta_t::primary_key_indices[i]]));
       }
-      sql.append(
-          quote_ident(d, meta_t::column_names[meta_t::primary_key_indices[i]]));
+      sql.push_back(')');
     }
-    sql.push_back(')');
   }
 
   sql.push_back(')');
