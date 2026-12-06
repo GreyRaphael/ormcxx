@@ -13,7 +13,12 @@
 
 namespace ormcxx {
 
-enum class dialect_kind { sqlite, mysql, postgresql };
+enum class dialect_kind { sqlite, mysql, postgresql, duckdb };
+
+[[nodiscard]] constexpr bool uses_dollar_placeholders(
+    dialect_kind d) noexcept {
+  return d == dialect_kind::postgresql || d == dialect_kind::duckdb;
+}
 
 [[nodiscard]] inline std::string quote_ident(dialect_kind d,
                                              std::string_view name) {
@@ -55,7 +60,7 @@ inline void append_uint(std::string& out, std::size_t val) {
 
 inline void append_placeholder(std::string& out, dialect_kind d,
                                std::size_t one_based_index) {
-  if (d == dialect_kind::postgresql) {
+  if (uses_dollar_placeholders(d)) {
     out.push_back('$');
     append_uint(out, one_based_index);
   }
@@ -94,6 +99,26 @@ template <typename IntT>
                                                    bool is_auto_inc) {
   if (d == dialect_kind::sqlite) {
     return "INTEGER";
+  }
+  if (d == dialect_kind::duckdb) {
+    if constexpr (std::same_as<IntT, char> ||
+                  std::same_as<IntT, signed char> ||
+                  std::same_as<IntT, std::int8_t>) {
+      return "TINYINT";
+    }
+    else if constexpr (std::same_as<IntT, unsigned char> ||
+                       std::same_as<IntT, std::uint8_t>) {
+      return "UTINYINT";
+    }
+    else if constexpr (sizeof(IntT) == 2) {
+      return std::is_unsigned_v<IntT> ? "USMALLINT" : "SMALLINT";
+    }
+    else if constexpr (sizeof(IntT) == 4) {
+      return std::is_unsigned_v<IntT> ? "UINTEGER" : "INTEGER";
+    }
+    else {
+      return std::is_unsigned_v<IntT> ? "UBIGINT" : "BIGINT";
+    }
   }
   if constexpr (std::same_as<IntT, char> || std::same_as<IntT, signed char> ||
                 std::same_as<IntT, std::int8_t>) {
@@ -262,7 +287,7 @@ template <typename FieldT>
     if (d == dialect_kind::sqlite) {
       return "REAL";
     }
-    if (d == dialect_kind::mysql) {
+    if (d == dialect_kind::mysql || d == dialect_kind::duckdb) {
       return "DOUBLE";
     }
     return "DOUBLE PRECISION";
@@ -270,6 +295,9 @@ template <typename FieldT>
   else if constexpr (std::same_as<U, std::string>) {
     if (d == dialect_kind::mysql && is_key_or_unique) {
       return "VARCHAR(255)";
+    }
+    if (d == dialect_kind::duckdb) {
+      return "VARCHAR";
     }
     return "TEXT";
   }

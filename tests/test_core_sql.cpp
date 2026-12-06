@@ -333,22 +333,41 @@ TEST_CASE("dialect quoting, type mapping, and pg placeholder rewriting") {
   CHECK(ormcxx::quote_ident(ormcxx::dialect_kind::mysql, "a`b") == "`a``b`");
   CHECK(ormcxx::quote_ident(ormcxx::dialect_kind::postgresql, "user") ==
         "\"user\"");
+  CHECK(ormcxx::quote_ident(ormcxx::dialect_kind::duckdb, "user") ==
+        "\"user\"");
 
   CHECK(ormcxx::sql_type_name<bool>(ormcxx::dialect_kind::sqlite) == "INTEGER");
   CHECK(ormcxx::sql_type_name<bool>(ormcxx::dialect_kind::mysql) == "BOOLEAN");
   CHECK(ormcxx::sql_type_name<bool>(ormcxx::dialect_kind::postgresql) ==
         "BOOLEAN");
+  CHECK(ormcxx::sql_type_name<bool>(ormcxx::dialect_kind::duckdb) == "BOOLEAN");
 
   CHECK(ormcxx::sql_type_name<std::string>(ormcxx::dialect_kind::mysql, 0,
                                            true) == "VARCHAR(255)");
   CHECK(ormcxx::sql_type_name<std::string>(ormcxx::dialect_kind::mysql, 64,
                                            true) == "VARCHAR(64)");
+  CHECK(ormcxx::sql_type_name<std::string>(ormcxx::dialect_kind::duckdb) ==
+        "VARCHAR");
+  CHECK(ormcxx::sql_type_name<std::int8_t>(ormcxx::dialect_kind::duckdb) ==
+        "TINYINT");
+  CHECK(ormcxx::sql_type_name<std::uint8_t>(ormcxx::dialect_kind::duckdb) ==
+        "UTINYINT");
+  CHECK(ormcxx::sql_type_name<std::uint64_t>(ormcxx::dialect_kind::duckdb) ==
+        "UBIGINT");
+  CHECK(ormcxx::sql_type_name<double>(ormcxx::dialect_kind::duckdb) ==
+        "DOUBLE");
   CHECK(ormcxx::sql_type_name<ormcxx::blob>(ormcxx::dialect_kind::postgresql) ==
         "BYTEA");
+  CHECK(ormcxx::sql_type_name<ormcxx::blob>(ormcxx::dialect_kind::duckdb) ==
+        "BLOB");
   CHECK(ormcxx::sql_type_name<ormcxx::decimal<12, 2>>(
             ormcxx::dialect_kind::postgresql) == "NUMERIC(12,2)");
+  CHECK(ormcxx::sql_type_name<ormcxx::decimal<12, 2>>(
+            ormcxx::dialect_kind::duckdb) == "DECIMAL(12,2)");
   CHECK(ormcxx::sql_type_name<std::int64_t>(
             ormcxx::dialect_kind::postgresql, 0, true, true) == "BIGSERIAL");
+  CHECK(ormcxx::sql_type_name<std::int64_t>(
+            ormcxx::dialect_kind::duckdb, 0, true, true) == "BIGINT");
 
   const std::string rewritten = ormcxx::rewrite_pg_placeholders(
       "SELECT 'a?b', 'it''s ?', E'esc\\'?here', \"col?\", $$?$$, "
@@ -414,8 +433,29 @@ TEST_CASE("DDL and CRUD SQL generation across dialects") {
         "`qty` INT NOT NULL, "
         "PRIMARY KEY (`tenant_id`, `item_key`)) DEFAULT CHARSET=utf8mb4");
 
+  const auto duckdb_ddl =
+      ormcxx::build_create_table_sql<User>(ormcxx::dialect_kind::duckdb);
+  CHECK(duckdb_ddl ==
+        "CREATE SEQUENCE IF NOT EXISTS \"ormcxx_seq_users_id\" START 1; "
+        "CREATE TABLE IF NOT EXISTS \"users\" ("
+        "\"id\" BIGINT NOT NULL DEFAULT nextval('\"ormcxx_seq_users_id\"'), "
+        "\"user_name\" VARCHAR(64) NOT NULL UNIQUE, "
+        "\"email\" VARCHAR(128), "
+        "\"role\" UTINYINT NOT NULL DEFAULT 1, "
+        "\"balance\" DECIMAL(12,2) NOT NULL DEFAULT 0.00, "
+        "\"code\" VARCHAR(8), "
+        "\"avatar\" BLOB, "
+        "\"created_at\" TIMESTAMP, "
+        "PRIMARY KEY (\"id\"))");
+
   CHECK(ormcxx::build_drop_table_sql<User>(ormcxx::dialect_kind::sqlite) ==
         "DROP TABLE IF EXISTS \"users\"");
+  CHECK(ormcxx::build_drop_table_sql<User>(ormcxx::dialect_kind::duckdb) ==
+        "DROP TABLE IF EXISTS \"users\"; "
+        "DROP SEQUENCE IF EXISTS \"ormcxx_seq_users_id\"");
+  CHECK(ormcxx::build_drop_table_sql<CompositeItem>(
+            ormcxx::dialect_kind::duckdb) ==
+        "DROP TABLE IF EXISTS \"composite_items\"");
 
   // Insert SQL
   CHECK(ormcxx::build_insert_sql<OnlyAuto>(ormcxx::dialect_kind::sqlite) ==
@@ -425,9 +465,19 @@ TEST_CASE("DDL and CRUD SQL generation across dialects") {
   CHECK(ormcxx::build_insert_sql<OnlyAuto>(ormcxx::dialect_kind::postgresql,
                                            true) ==
         "INSERT INTO \"only_auto\" DEFAULT VALUES RETURNING \"id\"");
+  CHECK(ormcxx::build_insert_sql<OnlyAuto>(ormcxx::dialect_kind::duckdb,
+                                           true) ==
+        "INSERT INTO \"only_auto\" DEFAULT VALUES RETURNING \"id\"");
+  CHECK(ormcxx::build_insert_sql<User>(ormcxx::dialect_kind::duckdb, true) ==
+        "INSERT INTO \"users\" (\"user_name\", \"email\", \"role\", "
+        "\"balance\", \"code\", \"avatar\", \"created_at\") VALUES "
+        "($1, $2, $3, $4, $5, $6, $7) RETURNING \"id\"");
 
   CHECK(ormcxx::build_insert_sql<CompositeItem>(
             ormcxx::dialect_kind::postgresql) ==
+        "INSERT INTO \"composite_items\" (\"tenant_id\", \"item_key\", \"qty\") "
+        "VALUES ($1, $2, $3)");
+  CHECK(ormcxx::build_insert_sql<CompositeItem>(ormcxx::dialect_kind::duckdb) ==
         "INSERT INTO \"composite_items\" (\"tenant_id\", \"item_key\", \"qty\") "
         "VALUES ($1, $2, $3)");
 
@@ -436,10 +486,17 @@ TEST_CASE("DDL and CRUD SQL generation across dialects") {
         "INSERT INTO \"composite_items\" (\"tenant_id\", \"item_key\", \"qty\") "
         "VALUES (?, ?, ?) ON CONFLICT (\"tenant_id\", \"item_key\") DO UPDATE "
         "SET \"qty\" = EXCLUDED.\"qty\"");
+  CHECK(ormcxx::build_upsert_sql<CompositeItem>(ormcxx::dialect_kind::duckdb) ==
+        "INSERT INTO \"composite_items\" (\"tenant_id\", \"item_key\", \"qty\") "
+        "VALUES ($1, $2, $3) ON CONFLICT (\"tenant_id\", \"item_key\") DO UPDATE "
+        "SET \"qty\" = EXCLUDED.\"qty\"");
   CHECK(ormcxx::build_upsert_sql<CompositeItem>(ormcxx::dialect_kind::mysql) ==
         "INSERT INTO `composite_items` (`tenant_id`, `item_key`, `qty`) "
         "VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE `qty` = ?");
   CHECK(ormcxx::build_upsert_sql<PkOnly>(ormcxx::dialect_kind::postgresql) ==
+        "INSERT INTO \"pk_only\" (\"a\", \"b\") VALUES ($1, $2) "
+        "ON CONFLICT (\"a\", \"b\") DO NOTHING");
+  CHECK(ormcxx::build_upsert_sql<PkOnly>(ormcxx::dialect_kind::duckdb) ==
         "INSERT INTO \"pk_only\" (\"a\", \"b\") VALUES ($1, $2) "
         "ON CONFLICT (\"a\", \"b\") DO NOTHING");
   CHECK(ormcxx::build_upsert_sql<PkOnly>(ormcxx::dialect_kind::mysql) ==
@@ -454,10 +511,18 @@ TEST_CASE("DDL and CRUD SQL generation across dialects") {
   CHECK((ormcxx::build_update_sql<User, &User::username, &User::email>(
             ormcxx::dialect_kind::mysql)) ==
         "UPDATE `users` SET `user_name` = ?, `email` = ? WHERE `id` = ?");
+  CHECK((ormcxx::build_update_sql<User, &User::username, &User::email>(
+            ormcxx::dialect_kind::duckdb)) ==
+        "UPDATE \"users\" SET \"user_name\" = $1, \"email\" = $2 "
+        "WHERE \"id\" = $3");
 
   // Remove by PK
   CHECK(ormcxx::build_remove_by_pk_sql<CompositeItem>(
             ormcxx::dialect_kind::postgresql) ==
+        "DELETE FROM \"composite_items\" WHERE \"tenant_id\" = $1 AND "
+        "\"item_key\" = $2");
+  CHECK(ormcxx::build_remove_by_pk_sql<CompositeItem>(
+            ormcxx::dialect_kind::duckdb) ==
         "DELETE FROM \"composite_items\" WHERE \"tenant_id\" = $1 AND "
         "\"item_key\" = $2");
 }
@@ -551,6 +616,13 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
     REQUIRE(ok_sql->params.size() == 2);
     CHECK(std::get<std::int64_t>(ok_sql->params[0]) == 10);
     CHECK(std::get<std::string>(ok_sql->params[1]) == "alice");
+
+    auto ok_duck = q.to_sql(ormcxx::dialect_kind::duckdb, "alice");
+    REQUIRE(ok_duck.has_value());
+    CHECK(ok_duck->sql.find("WHERE ((\"users\".\"id\" > $1) AND "
+                            "(\"users\".\"user_name\" = $2))") !=
+          std::string::npos);
+    REQUIRE(ok_duck->params.size() == 2);
 
     auto too_few = q.to_sql(ormcxx::dialect_kind::sqlite);
     CHECK(!too_few.has_value());

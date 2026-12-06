@@ -514,12 +514,12 @@ class db {
   template <entity_type T>
   [[nodiscard]] expected<std::int64_t, error> insert_id(const T& obj) {
     using meta_t = entity_meta<T>;
-    if constexpr (dialect_v == dialect_kind::postgresql &&
+    if constexpr (uses_dollar_placeholders(dialect_v) &&
                   !meta_t::has_auto_increment &&
                   meta_t::primary_key_count != 1) {
       return make_error(errc::unsupported,
-                        "insert_id on PostgreSQL requires auto_increment or "
-                        "single primary_key column");
+                        "insert_id on PostgreSQL/DuckDB requires "
+                        "auto_increment or single primary_key column");
     }
     const auto sql = build_insert_sql<T>(dialect_v, true);
     const auto params = detail::extract_insert_params(obj);
@@ -640,11 +640,10 @@ class db {
     std::vector<sql_value> params;
     params.reserve(sizeof...(Args));
     (params.push_back(to_sql_value(args)), ...);
-    if constexpr (dialect_v == dialect_kind::postgresql) {
-      if constexpr (sizeof...(Args) > 0) {
-        const auto rewritten = rewrite_pg_placeholders(sql);
-        return backend_.execute(rewritten, params);
-      }
+    if constexpr (uses_dollar_placeholders(dialect_v) &&
+                  sizeof...(Args) > 0) {
+      const auto rewritten = rewrite_pg_placeholders(sql);
+      return backend_.execute(rewritten, params);
     }
     return backend_.execute(sql, params);
   }
@@ -655,7 +654,7 @@ class db {
     std::vector<sql_value> params;
     params.reserve(sizeof...(Args));
     (params.push_back(to_sql_value(args)), ...);
-    if constexpr (dialect_v == dialect_kind::postgresql && sizeof...(Args) > 0) {
+    if constexpr (uses_dollar_placeholders(dialect_v) && sizeof...(Args) > 0) {
       const auto rewritten = rewrite_pg_placeholders(sql);
       return query_built<RowT>(rewritten, params);
     }

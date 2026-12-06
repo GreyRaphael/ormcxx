@@ -719,6 +719,28 @@ struct single_tuple_element<std::tuple<T0>> {
   using type = T0;
 };
 
+[[nodiscard]] inline std::string duckdb_sequence_name(std::string_view table,
+                                                      std::string_view col) {
+  std::string out = "ormcxx_seq_";
+  out.reserve(out.size() + table.size() + col.size() + 1);
+  out.append(table).append("_").append(col);
+  return out;
+}
+
+[[nodiscard]] inline std::string quote_sql_string(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('\'');
+  for (char c : s) {
+    if (c == '\'') {
+      out.push_back('\'');
+    }
+    out.push_back(c);
+  }
+  out.push_back('\'');
+  return out;
+}
+
 }  // namespace detail
 
 // ============================================================================
@@ -729,7 +751,21 @@ template <entity_type T>
 [[nodiscard]] inline std::string build_create_table_sql(
     dialect_kind d, bool if_not_exists = true) {
   using meta_t = entity_meta<T>;
-  std::string sql = "CREATE TABLE ";
+  std::string sql;
+  if constexpr (meta_t::has_auto_increment) {
+    if (d == dialect_kind::duckdb) {
+      const auto seq = detail::duckdb_sequence_name(
+          meta_t::table_name(),
+          meta_t::column_names[meta_t::auto_increment_index]);
+      sql.append("CREATE SEQUENCE ");
+      if (if_not_exists) {
+        sql.append("IF NOT EXISTS ");
+      }
+      sql.append(quote_ident(d, seq)).append(" START 1; ");
+    }
+  }
+
+  sql.append("CREATE TABLE ");
   if (if_not_exists) {
     sql.append("IF NOT EXISTS ");
   }
@@ -752,6 +788,7 @@ template <entity_type T>
         d, col_t::varchar_length, col_t::is_primary_key || col_t::is_unique,
         col_t::is_auto_increment));
 
+    bool has_duckdb_seq_default = false;
     if constexpr (col_t::is_auto_increment) {
       if (d == dialect_kind::sqlite) {
         sql.append(" PRIMARY KEY AUTOINCREMENT");
@@ -759,6 +796,14 @@ template <entity_type T>
       }
       else if (d == dialect_kind::mysql) {
         sql.append(" NOT NULL AUTO_INCREMENT");
+      }
+      else if (d == dialect_kind::duckdb) {
+        const auto seq =
+            detail::duckdb_sequence_name(meta_t::table_name(), col_t::name);
+        sql.append(" NOT NULL DEFAULT nextval(")
+            .append(detail::quote_sql_string(quote_ident(d, seq)))
+            .push_back(')');
+        has_duckdb_seq_default = true;
       }
       else {
         sql.append(" NOT NULL");
@@ -773,7 +818,9 @@ template <entity_type T>
     }
 
     if constexpr (col_t::has_default) {
-      sql.append(" DEFAULT ").append(col_t::default_value);
+      if (!has_duckdb_seq_default) {
+        sql.append(" DEFAULT ").append(col_t::default_value);
+      }
     }
   });
 
@@ -801,11 +848,24 @@ template <entity_type T>
 template <entity_type T>
 [[nodiscard]] inline std::string build_drop_table_sql(dialect_kind d,
                                                       bool if_exists = true) {
+  using meta_t = entity_meta<T>;
   std::string sql = "DROP TABLE ";
   if (if_exists) {
     sql.append("IF EXISTS ");
   }
-  sql.append(quote_ident(d, entity_meta<T>::table_name()));
+  sql.append(quote_ident(d, meta_t::table_name()));
+  if constexpr (meta_t::has_auto_increment) {
+    if (d == dialect_kind::duckdb) {
+      const auto seq = detail::duckdb_sequence_name(
+          meta_t::table_name(),
+          meta_t::column_names[meta_t::auto_increment_index]);
+      sql.append("; DROP SEQUENCE ");
+      if (if_exists) {
+        sql.append("IF EXISTS ");
+      }
+      sql.append(quote_ident(d, seq));
+    }
+  }
   return sql;
 }
 
@@ -843,7 +903,7 @@ template <entity_type T>
     sql.push_back(')');
   }
 
-  if (returning_id && d == dialect_kind::postgresql) {
+  if (returning_id && uses_dollar_placeholders(d)) {
     if constexpr (meta_t::has_auto_increment) {
       sql.append(" RETURNING ")
           .append(quote_ident(
