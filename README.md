@@ -1,6 +1,6 @@
 # ormcxx (C++20+ Header-Only ORM)
 
-纯 C++20+ Header-Only、无宏反射、类型安全的现代 C++ ORM 库，基于编译期反射库 [`refl`](https://github.com/GreyRaphael/refl)（Git Submodule），原生支持 **SQLite3**、**MySQL / MariaDB** 与 **PostgreSQL**，跨平台支持 **Linux / macOS / Windows**。
+纯 C++20+ Header-Only、无宏反射、类型安全的现代 C++ ORM 库，基于编译期反射库 [`refl`](https://github.com/GreyRaphael/refl)（Git Submodule），原生支持 **SQLite3**、**DuckDB**、**MySQL / MariaDB** 与 **PostgreSQL**，跨平台支持 **Linux / macOS / Windows**。
 
 ## 核心特性
 
@@ -107,21 +107,21 @@ int main() {
 
 ### 类型映射表
 
-| C++ 类型 | SQLite | MySQL | PostgreSQL |
-|---|---|---|---|
-| `bool` | `INTEGER` | `BOOLEAN` | `BOOLEAN` |
-| `int8_t` / `char` | `INTEGER` | `TINYINT` | `SMALLINT` |
-| `int16_t` / `int32_t` | `INTEGER` | `SMALLINT` / `INT` | `SMALLINT` / `INTEGER` |
-| `int64_t` / `uint64_t` | `INTEGER` | `BIGINT` / `BIGINT UNSIGNED` | `BIGINT` |
-| `float` / `double` | `REAL` | `FLOAT` / `DOUBLE` | `REAL` / `DOUBLE PRECISION` |
-| `std::string` | `TEXT` | `TEXT`（键列默认 `VARCHAR(255)`） | `TEXT` |
-| `std::array<char, N>` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` |
-| `ormcxx::blob` (`std::vector<std::byte>`) / `std::vector<char>` | `BLOB` | `BLOB` | `BYTEA` |
-| `ormcxx::date` / `time` | `TEXT` | `DATE` / `TIME` | `DATE` / `TIME` |
-| `ormcxx::datetime` / `timestamp` | `TEXT` | `DATETIME` / `TIMESTAMP` | `TIMESTAMP` |
-| `ormcxx::decimal<P, S>` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `NUMERIC(P,S)` |
-| `enum` / `enum class` | 底层整型 | 底层整型 | 底层整型 |
-| `std::optional<T>` | 允许 `NULL` | 允许 `NULL` | 允许 `NULL` |
+| C++ 类型 | SQLite | DuckDB | MySQL | PostgreSQL |
+|---|---|---|---|---|
+| `bool` | `INTEGER` | `BOOLEAN` | `BOOLEAN` | `BOOLEAN` |
+| `int8_t` / `char` | `INTEGER` | `TINYINT`（无符号 `UTINYINT`） | `TINYINT` | `SMALLINT` |
+| `int16_t` / `int32_t` | `INTEGER` | `SMALLINT` / `INTEGER`（无符号 `USMALLINT` / `UINTEGER`） | `SMALLINT` / `INT` | `SMALLINT` / `INTEGER` |
+| `int64_t` / `uint64_t` | `INTEGER` | `BIGINT` / `UBIGINT` | `BIGINT` / `BIGINT UNSIGNED` | `BIGINT` |
+| `float` / `double` | `REAL` | `REAL` / `DOUBLE` | `FLOAT` / `DOUBLE` | `REAL` / `DOUBLE PRECISION` |
+| `std::string` | `TEXT` | `VARCHAR` | `TEXT`（键列默认 `VARCHAR(255)`） | `TEXT` |
+| `std::array<char, N>` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` |
+| `ormcxx::blob` (`std::vector<std::byte>`) / `std::vector<char>` | `BLOB` | `BLOB` | `BLOB` | `BYTEA` |
+| `ormcxx::date` / `time` | `TEXT` | `DATE` / `TIME` | `DATE` / `TIME` | `DATE` / `TIME` |
+| `ormcxx::datetime` / `timestamp` | `TEXT` | `TIMESTAMP` | `DATETIME` / `TIMESTAMP` | `TIMESTAMP` |
+| `ormcxx::decimal<P, S>` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `NUMERIC(P,S)` |
+| `enum` / `enum class` | 底层整型 | 底层整型 | 底层整型 | 底层整型 |
+| `std::optional<T>` | 允许 `NULL` | 允许 `NULL` | 允许 `NULL` | 允许 `NULL` |
 
 ## 可选宏语法糖（`ormcxx/macros.hpp`）
 
@@ -155,7 +155,7 @@ auto tx = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
 
 ## 构建与测试
 
-使用系统安装的开发库（如 Debian/Ubuntu 下的 `libsqlite3-dev`、`libmysqlclient-dev`、`libpq-dev`）：
+使用系统或官方发行版安装的开发库（如 Debian/Ubuntu 下的 `libsqlite3-dev`、`libmysqlclient-dev`、`libpq-dev`，以及 DuckDB 官方 `libduckdb` 的 `duckdb.h` / `libduckdb`）：
 
 ```bash
 git clone --recursive https://github.com/GreyRaphael/ormcxx.git
@@ -174,11 +174,12 @@ cmake --build build-asan
 ctest --test-dir build-asan --output-on-failure
 ```
 
-按需启用 MySQL / PostgreSQL：
+按需启用 DuckDB / MySQL / PostgreSQL：
 
 ```bash
 cmake -S . -B build-all -G Ninja \
   -DORMCXX_ENABLE_SQLITE3=ON \
+  -DORMCXX_ENABLE_DUCKDB=ON \
   -DORMCXX_ENABLE_MYSQL=ON \
   -DORMCXX_ENABLE_POSTGRESQL=ON
 ```
@@ -189,7 +190,7 @@ cmake -S . -B build-all -G Ninja \
 
 ```cmake
 add_subdirectory(third_party/ormcxx)
-target_link_libraries(your_app PRIVATE ormcxx::sqlite)      # 或 ormcxx::mysql / ormcxx::postgresql / ormcxx::ormcxx
+target_link_libraries(your_app PRIVATE ormcxx::sqlite)      # 或 ormcxx::duckdb / ormcxx::mysql / ormcxx::postgresql / ormcxx::ormcxx
 ```
 
 方式二 — `FetchContent`：
@@ -205,4 +206,4 @@ FetchContent_MakeAvailable(ormcxx)
 target_link_libraries(your_app PRIVATE ormcxx::sqlite)
 ```
 
-作为子项目引入时，`ORMCXX_BUILD_TESTS`、`ORMCXX_BUILD_EXAMPLES` 与 `ORMCXX_ENABLE_SQLITE3` 自动默认为 `OFF`；也可以直接从 [GitHub Releases](https://github.com/GreyRaphael/ormcxx/releases) 下载 `ormcxx-v0.2.0-headers.tar.gz` / `.zip`（解压即得 `third_party/ormcxx/`、`third_party/refl/`、`README.md` 与 `LICENSE`），将 `third_party` 加入头文件搜索路径（`-Ithird_party`）并按需链接数据库驱动（如 `-lsqlite3`）即可零 CMake 引入。
+作为子项目引入时，`ORMCXX_BUILD_TESTS`、`ORMCXX_BUILD_EXAMPLES` 与 `ORMCXX_ENABLE_SQLITE3` 自动默认为 `OFF`；也可以直接从 [GitHub Releases](https://github.com/GreyRaphael/ormcxx/releases) 下载 `ormcxx-v0.2.0-headers.tar.gz` / `.zip`（解压即得 `third_party/ormcxx/`、`third_party/refl/`、`README.md` 与 `LICENSE`），将 `third_party` 加入头文件搜索路径（`-Ithird_party`）并按需链接数据库驱动（如 `-lsqlite3`、`-lduckdb`）即可零 CMake 引入。

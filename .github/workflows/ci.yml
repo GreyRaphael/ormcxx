@@ -168,3 +168,48 @@ jobs:
           ORMCXX_PG_DB: ormcxx_test
           ORMCXX_PG_PORT: 5432
         run: ctest --test-dir .build-db --output-on-failure
+
+  duckdb-integration:
+    name: Linux GCC DuckDB Integration
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install libduckdb
+        run: |
+          mkdir -p /tmp/duckdb-pkg
+          curl -fsSL https://github.com/duckdb/duckdb/releases/download/v1.2.2/libduckdb-linux-amd64.zip -o /tmp/duckdb-pkg/libduckdb.zip
+          unzip -q /tmp/duckdb-pkg/libduckdb.zip -d /tmp/duckdb-pkg
+          sudo cp /tmp/duckdb-pkg/duckdb.h /usr/local/include/
+          sudo cp /tmp/duckdb-pkg/libduckdb.so* /usr/local/lib/
+          sudo ldconfig
+          rm -rf /tmp/duckdb-pkg
+
+      - name: Configure and Build
+        run: |
+          cmake -S . -B .build-duckdb \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DORMCXX_ENABLE_SQLITE3=OFF \
+            -DORMCXX_ENABLE_DUCKDB=ON \
+            -DORMCXX_ENABLE_SANITIZERS=ON \
+            -DORMCXX_WERROR=ON
+          cmake --build .build-duckdb -j 4
+
+      - name: Run DuckDB Tests
+        run: ctest --test-dir .build-duckdb --output-on-failure
+
+      - name: Standalone -fno-exceptions Check
+        run: |
+          for std in c++20 c++23; do
+            g++ -std=${std} -O2 -fno-exceptions -Wall -Wextra -Wpedantic -Werror \
+              -DDOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS \
+              -Iinclude -Ithird_party/refl/include -isystem third_party/doctest \
+              tests/test_duckdb.cpp -L/usr/local/lib -Wl,-rpath,/usr/local/lib \
+              -lduckdb -lpthread -o /tmp/ormcxx_duckdb_noexcept_${std}
+            /tmp/ormcxx_duckdb_noexcept_${std}
+            rm -f /tmp/ormcxx_duckdb_noexcept_${std}
+          done
