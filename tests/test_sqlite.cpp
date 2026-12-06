@@ -196,18 +196,18 @@ struct refl::meta_config<sqlite_entities::TagPair> {
 };
 
 TEST_CASE("sqlite connection lifecycle and error handling") {
-  ormcxx::db<ormcxx::sqlite> db;
-  CHECK(!db.is_open());
+  static_assert(!std::default_initializable<ormcxx::db<ormcxx::sqlite>>);
+  static_assert(ormcxx::db_backend<ormcxx::sqlite>);
+  static_assert(ormcxx::executor<ormcxx::db<ormcxx::sqlite>>);
+  static_assert(ormcxx::executor<ormcxx::tx<ormcxx::sqlite>>);
 
-  auto not_conn = db.ping();
-  CHECK(!not_conn.has_value());
-  CHECK(not_conn.error().code == ormcxx::errc::not_connected);
-
-  auto empty_path = db.open("");
+  auto empty_path = ormcxx::sqlite::open("");
   CHECK(!empty_path.has_value());
   CHECK(empty_path.error().code == ormcxx::errc::invalid_argument);
 
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::sqlite::open();
+  REQUIRE(db_res.has_value());
+  auto db = std::move(*db_res);
   CHECK(db.is_open());
   CHECK(db.ping().has_value());
 
@@ -217,6 +217,14 @@ TEST_CASE("sqlite connection lifecycle and error handling") {
 
   db.close();
   CHECK(!db.is_open());
+
+  auto ping_closed = db.ping();
+  CHECK(!ping_closed.has_value());
+  CHECK(ping_closed.error().code == ormcxx::errc::not_connected);
+
+  auto exec_closed = db.execute("SELECT 1");
+  CHECK(!exec_closed.has_value());
+  CHECK(exec_closed.error().code == ormcxx::errc::not_connected);
 }
 
 TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
@@ -226,8 +234,9 @@ TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
   using sqlite_entities::TagPair;
   using sqlite_entities::User;
 
-  ormcxx::db<ormcxx::sqlite> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::sqlite::open(":memory:");
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<User>().has_value());
   REQUIRE(db.create_table<CompositeKv>().has_value());
   REQUIRE(db.create_table<TagPair>().has_value());
@@ -332,8 +341,9 @@ TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
 TEST_CASE("sqlite all data types roundtrip and null safety") {
   using sqlite_entities::AllTypes;
 
-  ormcxx::db<ormcxx::sqlite> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::sqlite::open(":memory:");
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<AllTypes>().has_value());
 
   AllTypes src{};
@@ -408,8 +418,9 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
   using sqlite_entities::Status;
   using sqlite_entities::User;
 
-  ormcxx::db<ormcxx::sqlite> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::sqlite::open(":memory:");
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<User>().has_value());
   REQUIRE(db.create_table<Order>().has_value());
 
@@ -513,23 +524,24 @@ TEST_CASE("sqlite transactions and scoped RAII rollback") {
   using sqlite_entities::Status;
   using sqlite_entities::User;
 
-  ormcxx::db<ormcxx::sqlite> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::sqlite::open(":memory:");
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<User>().has_value());
 
   // 1. Scoped transaction auto-rolls back when not committed
   {
     auto tx = db.begin_transaction();
     REQUIRE(tx.has_value());
-    REQUIRE(db.insert(User{0, "temp", std::nullopt, 20, Status::Active})
+    REQUIRE(tx->insert(User{0, "temp", std::nullopt, 20, Status::Active})
                 .has_value());
-    CHECK(db.from<User>().count().value() == 1);
+    CHECK(tx->from<User>().count().value() == 1);
   }
   CHECK(db.from<User>().count().value() == 0);
 
   // 2. Closure transaction commits on success and allows batch insert inside
-  auto tx_ok = db.transaction([&]() -> ormcxx::expected<std::uint64_t, ormcxx::error> {
-    return db.insert(std::vector<User>{
+  auto tx_ok = db.transaction([&](auto& tx) -> ormcxx::result<std::uint64_t> {
+    return tx.insert(std::vector<User>{
         {0, "u1", std::nullopt, 20, Status::Active},
         {0, "u2", std::nullopt, 21, Status::Active},
     });
@@ -539,8 +551,8 @@ TEST_CASE("sqlite transactions and scoped RAII rollback") {
   CHECK(db.from<User>().count().value() == 2);
 
   // 3. Closure transaction rolls back on error
-  auto tx_err = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
-    REQUIRE(db.insert(User{0, "u3", std::nullopt, 22, Status::Active})
+  auto tx_err = db.transaction([&](auto& tx) -> ormcxx::result<void> {
+    REQUIRE(tx.insert(User{0, "u3", std::nullopt, 22, Status::Active})
                 .has_value());
     return ormcxx::make_error(ormcxx::errc::execute_failed, "abort");
   });
@@ -557,10 +569,10 @@ TEST_CASE("connection_pool concurrency and lifetime safety") {
   std::filesystem::remove(tmp_path);
 
   {
-    ormcxx::db<ormcxx::sqlite> setup;
-    REQUIRE(setup.open(tmp_path.string()).has_value());
-    REQUIRE(setup.execute("PRAGMA journal_mode=WAL;").has_value());
-    REQUIRE(setup.create_table<User>().has_value());
+    auto setup_res = ormcxx::sqlite::open(
+        ormcxx::sqlite::options{.path = tmp_path.string(), .wal_mode = true});
+    REQUIRE(setup_res.has_value());
+    REQUIRE((*setup_res).create_table<User>().has_value());
   }
 
   {
@@ -571,9 +583,9 @@ TEST_CASE("connection_pool concurrency and lifetime safety") {
         .max_idle_time = std::chrono::seconds(60),
         .validate_on_acquire = true,
     };
-    ormcxx::connect_options copts{
-        .database = tmp_path.string(),
-        .timeout_seconds = 5,
+    ormcxx::sqlite::options copts{
+        .path = tmp_path.string(),
+        .busy_timeout_ms = 5000,
     };
     ormcxx::connection_pool<ormcxx::sqlite> pool(popts, copts);
     REQUIRE(pool.init().has_value());
@@ -624,7 +636,7 @@ TEST_CASE("connection_pool concurrency and lifetime safety") {
               .max_size = 1,
               .acquire_timeout = std::chrono::milliseconds(40),
           },
-          ormcxx::connect_options{.database = tmp_path.string()});
+          ormcxx::sqlite::options{.path = tmp_path.string()});
       REQUIRE(tiny_pool.init().has_value());
 
       auto c1 = tiny_pool.acquire();
@@ -649,23 +661,24 @@ TEST_CASE("sqlite end-to-end with optional macros") {
   using sqlite_entities::MacroNote;
   using sqlite_entities::MacroSecret;
 
-  ormcxx::db<ormcxx::sqlite> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::sqlite::open(":memory:");
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<MacroNote>().has_value());
   REQUIRE(db.create_table<MacroSecret>().has_value());
 
-  auto tx_ok = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
+  auto tx_ok = db.transaction([&](auto& tx) -> ormcxx::result<void> {
     ORMCXX_TRY_ASSIGN(auto note_id,
-                      db.insert_id(MacroNote{0, "alpha", "work"}));
-    ORMCXX_TRY(db.insert(MacroSecret{0, note_id, "secret-payload"}));
+                      tx.insert_id(MacroNote{0, "alpha", "work"}));
+    ORMCXX_TRY(tx.insert(MacroSecret{0, note_id, "secret-payload"}));
     return {};
   });
   REQUIRE(tx_ok.has_value());
 
   // Duplicate unique title triggers ORMCXX_TRY early return and rolls back.
-  auto tx_fail = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
-    ORMCXX_TRY(db.insert(MacroNote{0, "beta", std::nullopt}));
-    ORMCXX_TRY(db.insert(MacroNote{0, "alpha", std::nullopt}));
+  auto tx_fail = db.transaction([&](auto& tx) -> ormcxx::result<void> {
+    ORMCXX_TRY(tx.insert(MacroNote{0, "beta", std::nullopt}));
+    ORMCXX_TRY(tx.insert(MacroNote{0, "alpha", std::nullopt}));
     return {};
   });
   REQUIRE(!tx_fail.has_value());
@@ -700,8 +713,9 @@ TEST_CASE("sqlite PK trio (find/erase/patch), streaming each, and chrono") {
     std::optional<sys_time<microseconds>> us{};
   };
 
-  ormcxx::db<ormcxx::sqlite> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::sqlite::open(":memory:");
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<User>().has_value());
   REQUIRE(db.create_table<CompositeKv>().has_value());
   REQUIRE(db.create_table<ChronoEvent>().has_value());
@@ -821,4 +835,169 @@ TEST_CASE("sqlite PK trio (find/erase/patch), streaming each, and chrono") {
       db.from<ChronoEvent>().where(col<&ChronoEvent::id> == 2).all();
   CHECK(!bad_evs.has_value());
   CHECK(bad_evs.error().code == ormcxx::errc::type_conversion_failed);
+}
+
+namespace sqlite_probes {
+
+template <typename PQ, typename... Args>
+concept can_pq_all = requires(PQ& pq, Args&&... args) {
+  pq.all(std::forward<Args>(args)...);
+};
+
+template <typename PQ, typename... Args>
+concept can_pc_exec = requires(PQ& pc, Args&&... args) {
+  pc.execute(std::forward<Args>(args)...);
+};
+
+inline ormcxx::result<std::int64_t> insert_user_via_executor(
+    ormcxx::executor auto& ex, std::string name, int age) {
+  return ex.insert_id(sqlite_entities::User{
+      0, std::move(name), std::nullopt, age, sqlite_entities::Status::Active});
+}
+
+}  // namespace sqlite_probes
+
+TEST_CASE("sqlite tx handles, executor concept, prepare, and lifetime safety") {
+  using ormcxx::arg;
+  using ormcxx::col;
+  using sqlite_entities::Status;
+  using sqlite_entities::User;
+
+  const auto wal_db =
+      std::filesystem::temp_directory_path() / "ormcxx_wal_options_test.db";
+  std::filesystem::remove(wal_db);
+  std::filesystem::remove(wal_db.string() + "-wal");
+  std::filesystem::remove(wal_db.string() + "-shm");
+
+  {
+    auto wal_res = ormcxx::sqlite::open(ormcxx::sqlite::options{
+        .path = wal_db.string(),
+        .read_only = false,
+        .create_if_missing = true,
+        .busy_timeout_ms = 2000,
+        .foreign_keys = true,
+        .wal_mode = true,
+    });
+    REQUIRE(wal_res.has_value());
+    auto journal_mode = wal_res->query_one<std::string>("PRAGMA journal_mode");
+    REQUIRE(journal_mode.has_value());
+    REQUIRE(journal_mode->has_value());
+    CHECK(**journal_mode == "wal");
+  }
+  std::filesystem::remove(wal_db);
+  std::filesystem::remove(wal_db.string() + "-wal");
+  std::filesystem::remove(wal_db.string() + "-shm");
+
+  auto db_res = ormcxx::sqlite::open();
+  REQUIRE(db_res.has_value());
+  auto db = std::move(*db_res);
+  REQUIRE(db.create_table<User>().has_value());
+
+  // Same generic executor helper works directly on db and inside tx&
+  REQUIRE(sqlite_probes::insert_user_via_executor(db, "db_user", 40).has_value());
+  auto tx_res = db.transaction([&](ormcxx::tx<ormcxx::sqlite>& tx) -> ormcxx::result<void> {
+    ORMCXX_TRY_ASSIGN(auto uid,
+                      sqlite_probes::insert_user_via_executor(tx, "tx_user", 25));
+    CHECK(uid > 0);
+    return {};
+  });
+  REQUIRE(tx_res.has_value());
+  CHECK(db.from<User>().count().value() == 2);
+
+  // Manual rollback and use-after-rollback rejection on explicit tx
+  {
+    auto tx = db.begin_transaction();
+    REQUIRE(tx.has_value());
+    REQUIRE(sqlite_probes::insert_user_via_executor(*tx, "will_rollback", 19)
+                .has_value());
+    REQUIRE(tx->rollback().has_value());
+    CHECK(!tx->is_active());
+    auto after_rb = tx->execute("SELECT 1");
+    CHECK(!after_rb.has_value());
+    CHECK(after_rb.error().code == ormcxx::errc::not_connected);
+  }
+  CHECK(db.from<User>().count().value() == 2);
+
+  // Prepared query reuse (all, one, each with early stop) + compile-time arg checks
+  auto pq = db.prepare(
+      db.from<User>()
+          .where(col<&User::status> == Status::Active &&
+                 col<&User::age> >= arg<int>)
+          .order_by<&User::id>());
+  REQUIRE(pq.has_value());
+  static_assert(sqlite_probes::can_pq_all<decltype(*pq), int>);
+  static_assert(!sqlite_probes::can_pq_all<decltype(*pq)>);
+  static_assert(!sqlite_probes::can_pq_all<decltype(*pq), const char*>);
+  static_assert(!sqlite_probes::can_pq_all<decltype(*pq), int, int>);
+
+  auto over_30 = pq->all(30);
+  REQUIRE(over_30.has_value());
+  REQUIRE(over_30->size() == 1);
+  CHECK(over_30->front().name == "db_user");
+
+  auto all_adults = pq->all(20);
+  REQUIRE(all_adults.has_value());
+  CHECK(all_adults->size() == 2);
+
+  auto one_adult = pq->one(20);
+  REQUIRE(one_adult.has_value());
+  REQUIRE(one_adult->has_value());
+  CHECK((*one_adult)->name == "db_user");
+
+  int stop_early = 0;
+  REQUIRE(pq->each(
+                [&](const User&) {
+                  ++stop_early;
+                  return false;
+                },
+                20)
+              .has_value());
+  CHECK(stop_early == 1);
+
+  // Prepared update & remove commands
+  auto pu = db.prepare(db.update<User>()
+                           .set(col<&User::age>, arg<int>)
+                           .where(col<&User::name> == arg<std::string_view>));
+  REQUIRE(pu.has_value());
+  static_assert(
+      sqlite_probes::can_pc_exec<decltype(*pu), int, std::string_view>);
+  static_assert(!sqlite_probes::can_pc_exec<decltype(*pu), std::string_view, int>);
+  CHECK(pu->execute(31, "tx_user").value() == 1);
+  CHECK(db.from<User>().where(col<&User::name> == "tx_user").one().value()->age ==
+        31);
+
+  auto pr = db.prepare(ormcxx::remove<User>().where(col<&User::age> > arg<int>));
+  REQUIRE(pr.has_value());
+  CHECK(pr->execute(35).value() == 1);
+  CHECK(db.from<User>().count().value() == 1);
+
+  // Moving db keeps prepared statements working, and closing/destroying db
+  // invalidates them safely with errc::not_connected and zero ASan leaks/UAF.
+  auto moved_db = std::move(db);
+  auto still_ok = pq->all(20);
+  REQUIRE(still_ok.has_value());
+  CHECK(still_ok->size() == 1);
+
+  moved_db.close();
+  auto after_close = pq->all(20);
+  CHECK(!after_close.has_value());
+  CHECK(after_close.error().code == ormcxx::errc::not_connected);
+  auto upd_after_close = pu->execute(99, "tx_user");
+  CHECK(!upd_after_close.has_value());
+  CHECK(upd_after_close.error().code == ormcxx::errc::not_connected);
+
+  // Statement outliving destroyed db instance must also destruct cleanly
+  std::optional<std::remove_reference_t<decltype(*pq)>> orphan_pq;
+  {
+    auto temp_db = ormcxx::sqlite::open();
+    REQUIRE(temp_db.has_value());
+    REQUIRE(temp_db->create_table<User>().has_value());
+    auto stmt_res =
+        temp_db->prepare(ormcxx::from<User>().where(col<&User::age> >= arg<int>));
+    REQUIRE(stmt_res.has_value());
+    orphan_pq.emplace(std::move(*stmt_res));
+  }
+  auto orphan_res = orphan_pq->all(0);
+  CHECK(!orphan_res.has_value());
+  CHECK(orphan_res.error().code == ormcxx::errc::not_connected);
 }

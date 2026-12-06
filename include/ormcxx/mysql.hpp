@@ -10,11 +10,13 @@
 
 #include <algorithm>
 #include <charconv>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -242,12 +244,133 @@ class mysql_row_reader {
   std::vector<col_slot>& slots_;
 };
 
+struct mysql_conn_holder {
+  MYSQL* conn{nullptr};
+
+  ~mysql_conn_holder() {
+    if (conn) {
+      mysql_close(conn);
+    }
+  }
+};
+
 }  // namespace detail
 
 class mysql {
  public:
   static constexpr dialect_kind dialect_v = dialect_kind::mysql;
   static constexpr unsigned long max_buffer_hard_limit = 1024UL * 1024UL * 1024UL;
+
+  struct options {
+    std::string host{"127.0.0.1"};
+    std::string user{};
+    std::string password{};
+    std::string database{};
+    std::uint16_t port{3306};
+    int timeout_seconds{5};
+    std::string charset{"utf8mb4"};
+    std::size_t max_result_buffer_size{16u * 1024u * 1024u};
+  };
+
+  class prepared_statement {
+   public:
+    prepared_statement(const prepared_statement&) = delete;
+    prepared_statement& operator=(const prepared_statement&) = delete;
+
+    prepared_statement(prepared_statement&& other) noexcept
+        : holder_(std::move(other.holder_)),
+          alive_(std::move(other.alive_)),
+          stmt_(std::exchange(other.stmt_, nullptr)),
+          max_result_buffer_size_(other.max_result_buffer_size_),
+          sql_(std::move(other.sql_)) {}
+
+    prepared_statement& operator=(prepared_statement&& other) noexcept {
+      if (this != &other) {
+        close_stmt();
+        holder_ = std::move(other.holder_);
+        alive_ = std::move(other.alive_);
+        stmt_ = std::exchange(other.stmt_, nullptr);
+        max_result_buffer_size_ = other.max_result_buffer_size_;
+        sql_ = std::move(other.sql_);
+      }
+      return *this;
+    }
+
+    ~prepared_statement() { close_stmt(); }
+
+    [[nodiscard]] result<std::uint64_t> execute(
+        std::span<const sql_value> params) {
+      if (!is_usable()) {
+        return make_error(errc::not_connected,
+                          "mysql prepared statement is no longer active");
+      }
+      stmt_reset_guard rguard{stmt_};
+      auto exec_res = mysql::bind_and_execute(stmt_, params, sql_);
+      if (!exec_res) {
+        return unexpected<error>(std::move(exec_res).error());
+      }
+      return static_cast<std::uint64_t>(mysql_stmt_affected_rows(stmt_));
+    }
+
+    template <typename RowCallback>
+    [[nodiscard]] result<void> query_rows(std::span<const sql_value> params,
+                                          RowCallback&& on_row) {
+      if (!is_usable()) {
+        return make_error(errc::not_connected,
+                          "mysql prepared statement is no longer active");
+      }
+      stmt_reset_guard rguard{stmt_};
+      return mysql::fetch_stmt_rows(stmt_, params, sql_,
+                                    max_result_buffer_size_,
+                                    std::forward<RowCallback>(on_row));
+    }
+
+   private:
+    friend class mysql;
+
+    struct stmt_reset_guard {
+      MYSQL_STMT* stmt{nullptr};
+      ~stmt_reset_guard() {
+        if (stmt) {
+          (void)mysql_stmt_reset(stmt);
+        }
+      }
+    };
+
+    prepared_statement(std::shared_ptr<detail::mysql_conn_holder> holder,
+                       std::shared_ptr<bool> alive, MYSQL_STMT* stmt,
+                       unsigned long max_buf, std::string sql) noexcept
+        : holder_(std::move(holder)),
+          alive_(std::move(alive)),
+          stmt_(stmt),
+          max_result_buffer_size_(max_buf),
+          sql_(std::move(sql)) {}
+
+    [[nodiscard]] bool is_usable() const noexcept {
+      return stmt_ != nullptr && holder_ && holder_->conn != nullptr &&
+             alive_ && *alive_;
+    }
+
+    void close_stmt() noexcept {
+      if (stmt_) {
+        mysql_stmt_close(stmt_);
+        stmt_ = nullptr;
+      }
+      holder_.reset();
+      alive_.reset();
+    }
+
+    std::shared_ptr<detail::mysql_conn_holder> holder_{};
+    std::shared_ptr<bool> alive_{};
+    MYSQL_STMT* stmt_{nullptr};
+    unsigned long max_result_buffer_size_{16UL * 1024UL * 1024UL};
+    std::string sql_{};
+  };
+
+  template <typename Self = mysql>
+  [[nodiscard]] static result<db<Self>> open(const options& opts = {}) {
+    return db<Self>::open(opts);
+  }
 
   mysql() = default;
 
@@ -257,14 +380,16 @@ class mysql {
   mysql& operator=(const mysql&) = delete;
 
   mysql(mysql&& other) noexcept
-      : conn_(std::exchange(other.conn_, nullptr)),
+      : holder_(std::move(other.holder_)),
+        alive_(std::move(other.alive_)),
         in_transaction_(std::exchange(other.in_transaction_, false)),
         max_result_buffer_size_(other.max_result_buffer_size_) {}
 
   mysql& operator=(mysql&& other) noexcept {
     if (this != &other) {
       close();
-      conn_ = std::exchange(other.conn_, nullptr);
+      holder_ = std::move(other.holder_);
+      alive_ = std::move(other.alive_);
       in_transaction_ = std::exchange(other.in_transaction_, false);
       max_result_buffer_size_ = other.max_result_buffer_size_;
     }
@@ -279,29 +404,26 @@ class mysql {
     return max_result_buffer_size_;
   }
 
-  [[nodiscard]] expected<void, error> open(const connect_options& opts) {
+  [[nodiscard]] result<void> open_backend(const options& opts) {
     close();
 
     MYSQL* raw = mysql_init(nullptr);
     if (!raw) {
       return make_error(errc::connection_failed, "mysql_init failed");
     }
+    conn_guard guard{raw};
 
     if (opts.timeout_seconds > 0) {
       unsigned int timeout = static_cast<unsigned int>(opts.timeout_seconds);
       if (mysql_options(raw, MYSQL_OPT_CONNECT_TIMEOUT, &timeout) != 0) {
-        auto err = make_conn_error(raw, errc::connection_failed, {});
-        mysql_close(raw);
-        return err;
+        return make_conn_error(raw, errc::connection_failed, {});
       }
     }
 
     const char* charset =
         opts.charset.empty() ? "utf8mb4" : opts.charset.c_str();
     if (mysql_options(raw, MYSQL_SET_CHARSET_NAME, charset) != 0) {
-      auto err = make_conn_error(raw, errc::connection_failed, {});
-      mysql_close(raw);
-      return err;
+      return make_conn_error(raw, errc::connection_failed, {});
     }
 
     const unsigned int port = opts.port == 0 ? 3306u : opts.port;
@@ -311,37 +433,43 @@ class mysql {
     const char* db_name = opts.database.empty() ? nullptr : opts.database.c_str();
 
     if (!mysql_real_connect(raw, host, user, pwd, db_name, port, nullptr, 0)) {
-      auto err = make_conn_error(raw, errc::connection_failed, {});
-      mysql_close(raw);
-      return err;
+      return make_conn_error(raw, errc::connection_failed, {});
     }
 
-    conn_ = raw;
+    auto h = std::make_shared<detail::mysql_conn_holder>();
+    h->conn = std::exchange(guard.conn, nullptr);
+    holder_ = std::move(h);
+    alive_ = std::make_shared<bool>(true);
     in_transaction_ = false;
+    set_max_result_buffer_size(
+        static_cast<unsigned long>(opts.max_result_buffer_size));
     return {};
   }
 
   void close() noexcept {
-    if (conn_) {
-      mysql_close(conn_);
-      conn_ = nullptr;
+    if (alive_) {
+      *alive_ = false;
+      alive_.reset();
     }
+    holder_.reset();
     in_transaction_ = false;
   }
 
-  [[nodiscard]] bool is_open() const noexcept { return conn_ != nullptr; }
+  [[nodiscard]] bool is_open() const noexcept {
+    return holder_ != nullptr && holder_->conn != nullptr;
+  }
 
-  [[nodiscard]] expected<void, error> ping() {
-    if (!conn_) {
+  [[nodiscard]] result<void> ping() {
+    if (!is_open()) {
       return make_error(errc::not_connected, "mysql connection is not open");
     }
-    if (mysql_ping(conn_) != 0) {
-      return make_conn_error(conn_, errc::backend_error, {});
+    if (mysql_ping(conn_handle()) != 0) {
+      return make_conn_error(conn_handle(), errc::backend_error, {});
     }
     return {};
   }
 
-  [[nodiscard]] expected<void, error> begin() {
+  [[nodiscard]] result<void> begin() {
     auto r = exec_control_sql("START TRANSACTION");
     if (r) {
       in_transaction_ = true;
@@ -349,7 +477,7 @@ class mysql {
     return r;
   }
 
-  [[nodiscard]] expected<void, error> commit() {
+  [[nodiscard]] result<void> commit() {
     auto r = exec_control_sql("COMMIT");
     if (r) {
       in_transaction_ = false;
@@ -357,22 +485,34 @@ class mysql {
     return r;
   }
 
-  [[nodiscard]] expected<void, error> rollback() {
+  [[nodiscard]] result<void> rollback() {
     auto r = exec_control_sql("ROLLBACK");
     in_transaction_ = false;
     return r;
   }
 
-  [[nodiscard]] expected<std::uint64_t, error> execute(
+  [[nodiscard]] result<prepared_statement> prepare(std::string_view sql) {
+    if (!is_open()) {
+      return make_error(errc::not_connected, "mysql connection is not open");
+    }
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
+    if (!stmt_res) {
+      return unexpected<error>(std::move(stmt_res).error());
+    }
+    return prepared_statement(holder_, alive_, *stmt_res,
+                              max_result_buffer_size_, std::string(sql));
+  }
+
+  [[nodiscard]] result<std::uint64_t> execute(
       std::string_view sql, std::span<const sql_value> params) {
-    if (!conn_) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "mysql connection is not open");
     }
     if (params.empty()) {
       return execute_unparameterized(sql);
     }
 
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
@@ -385,12 +525,12 @@ class mysql {
     return static_cast<std::uint64_t>(mysql_stmt_affected_rows(*stmt_res));
   }
 
-  [[nodiscard]] expected<std::int64_t, error> execute_insert_id(
+  [[nodiscard]] result<std::int64_t> execute_insert_id(
       std::string_view sql, std::span<const sql_value> params) {
-    if (!conn_) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "mysql connection is not open");
     }
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
@@ -403,17 +543,17 @@ class mysql {
     return static_cast<std::int64_t>(mysql_stmt_insert_id(*stmt_res));
   }
 
-  [[nodiscard]] expected<std::uint64_t, error> execute_batch(
+  [[nodiscard]] result<std::uint64_t> execute_batch(
       std::string_view sql,
       std::span<const std::vector<sql_value>> batch_params) {
-    if (!conn_) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "mysql connection is not open");
     }
     if (batch_params.empty()) {
       return std::uint64_t{0};
     }
 
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
@@ -452,23 +592,149 @@ class mysql {
   }
 
   template <typename RowCallback>
-  [[nodiscard]] expected<void, error> query_rows(
-      std::string_view sql, std::span<const sql_value> params,
-      RowCallback&& on_row) {
-    if (!conn_) {
+  [[nodiscard]] result<void> query_rows(std::string_view sql,
+                                        std::span<const sql_value> params,
+                                        RowCallback&& on_row) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "mysql connection is not open");
     }
 
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
     stmt_guard guard{*stmt_res};
+    return fetch_stmt_rows(*stmt_res, params, sql, max_result_buffer_size_,
+                           std::forward<RowCallback>(on_row));
+  }
 
-    MYSQL_RES* meta = mysql_stmt_result_metadata(*stmt_res);
+ private:
+  struct conn_guard {
+    MYSQL* conn{nullptr};
+    ~conn_guard() {
+      if (conn) {
+        mysql_close(conn);
+      }
+    }
+  };
+
+  struct stmt_guard {
+    MYSQL_STMT* stmt{nullptr};
+    ~stmt_guard() {
+      if (stmt) {
+        mysql_stmt_close(stmt);
+      }
+    }
+  };
+
+  struct res_guard {
+    MYSQL_RES* res{nullptr};
+    ~res_guard() {
+      if (res) {
+        mysql_free_result(res);
+      }
+    }
+  };
+
+  struct stmt_res_guard {
+    MYSQL_STMT* stmt{nullptr};
+    ~stmt_res_guard() {
+      if (stmt) {
+        mysql_stmt_free_result(stmt);
+      }
+    }
+  };
+
+  struct param_storage {
+    std::deque<signed char> bools;
+    std::deque<std::int64_t> i64s;
+    std::deque<std::uint64_t> u64s;
+    std::deque<double> doubles;
+    std::deque<std::string> strings;
+    std::deque<blob> blobs;
+    std::deque<unsigned long> lengths;
+    std::deque<detail::mysql_null_t> nulls;
+  };
+
+  [[nodiscard]] MYSQL* conn_handle() const noexcept {
+    return holder_ ? holder_->conn : nullptr;
+  }
+
+  [[nodiscard]] static unexpected<error> make_conn_error(MYSQL* conn, errc code,
+                                                         std::string_view sql) {
+    const unsigned int err_no = mysql_errno(conn);
+    const char* msg = mysql_error(conn);
+    return make_error(code, msg ? std::string(msg) : std::string{},
+                      static_cast<int>(err_no), std::string(sql));
+  }
+
+  [[nodiscard]] static unexpected<error> make_stmt_error(MYSQL_STMT* stmt,
+                                                         errc code,
+                                                         std::string_view sql) {
+    const unsigned int err_no = mysql_stmt_errno(stmt);
+    const char* msg = mysql_stmt_error(stmt);
+    return make_error(code, msg ? std::string(msg) : std::string{},
+                      static_cast<int>(err_no), std::string(sql));
+  }
+
+  [[nodiscard]] result<void> exec_control_sql(const char* sql) {
+    if (!is_open()) {
+      return make_error(errc::not_connected, "mysql connection is not open");
+    }
+    MYSQL* conn = conn_handle();
+    if (mysql_real_query(conn, sql, static_cast<unsigned long>(std::strlen(sql))) !=
+        0) {
+      return make_conn_error(conn, errc::transaction_failed, sql);
+    }
+    return {};
+  }
+
+  [[nodiscard]] result<std::uint64_t> execute_unparameterized(
+      std::string_view sql) {
+    if (sql.size() >
+        static_cast<std::size_t>((std::numeric_limits<unsigned long>::max)())) {
+      return make_error(errc::invalid_sql, "SQL length exceeds unsigned long");
+    }
+    MYSQL* conn = conn_handle();
+    if (mysql_real_query(conn, sql.data(),
+                         static_cast<unsigned long>(sql.size())) != 0) {
+      return make_conn_error(conn, errc::execute_failed, sql);
+    }
+    const auto affected = mysql_affected_rows(conn);
+    if (affected == static_cast<my_ulonglong>(-1)) {
+      return std::uint64_t{0};
+    }
+    return static_cast<std::uint64_t>(affected);
+  }
+
+  [[nodiscard]] static result<MYSQL_STMT*> prepare_stmt(MYSQL* conn,
+                                                        std::string_view sql) {
+    if (sql.size() >
+        static_cast<std::size_t>((std::numeric_limits<unsigned long>::max)())) {
+      return make_error(errc::invalid_sql, "SQL length exceeds unsigned long");
+    }
+    MYSQL_STMT* stmt = mysql_stmt_init(conn);
+    if (!stmt) {
+      return make_conn_error(conn, errc::prepare_failed, sql);
+    }
+    if (mysql_stmt_prepare(stmt, sql.data(),
+                           static_cast<unsigned long>(sql.size())) != 0) {
+      auto err = make_stmt_error(stmt, errc::prepare_failed, sql);
+      mysql_stmt_close(stmt);
+      return err;
+    }
+    return stmt;
+  }
+
+  template <typename RowCallback>
+  [[nodiscard]] static result<void> fetch_stmt_rows(
+      MYSQL_STMT* stmt, std::span<const sql_value> params,
+      std::string_view sql, unsigned long max_result_buffer_size,
+      RowCallback&& on_row) {
+    MYSQL_RES* meta = mysql_stmt_result_metadata(stmt);
     res_guard meta_guard{meta};
 
-    auto exec_res = bind_and_execute(*stmt_res, params, sql);
+    auto exec_res = bind_and_execute(stmt, params, sql);
     if (!exec_res) {
       return exec_res;
     }
@@ -477,10 +743,10 @@ class mysql {
       return {};
     }
 
-    if (mysql_stmt_store_result(*stmt_res) != 0) {
-      return make_stmt_error(*stmt_res, errc::fetch_failed, sql);
+    if (mysql_stmt_store_result(stmt) != 0) {
+      return make_stmt_error(stmt, errc::fetch_failed, sql);
     }
-    stmt_res_guard res_store_guard{*stmt_res};
+    stmt_res_guard res_store_guard{stmt};
 
     const unsigned int field_count = mysql_num_fields(meta);
     std::vector<detail::mysql_row_reader::col_slot> slots(field_count);
@@ -559,8 +825,8 @@ class mysql {
     }
 
     if (field_count > 0 &&
-        mysql_stmt_bind_result(*stmt_res, result_binds.data()) != 0) {
-      return make_stmt_error(*stmt_res, errc::fetch_failed, sql);
+        mysql_stmt_bind_result(stmt, result_binds.data()) != 0) {
+      return make_stmt_error(stmt, errc::fetch_failed, sql);
     }
 
     detail::mysql_row_reader reader(slots);
@@ -573,12 +839,12 @@ class mysql {
         slot.error_flag = 0;
       }
 
-      const int fetch_rc = mysql_stmt_fetch(*stmt_res);
+      const int fetch_rc = mysql_stmt_fetch(stmt);
       if (fetch_rc == MYSQL_NO_DATA) {
         break;
       }
       if (fetch_rc != 0 && fetch_rc != MYSQL_DATA_TRUNCATED) {
-        return make_stmt_error(*stmt_res, errc::fetch_failed, sql);
+        return make_stmt_error(stmt, errc::fetch_failed, sql);
       }
 
       for (unsigned int i = 0; i < field_count; ++i) {
@@ -588,7 +854,7 @@ class mysql {
           continue;
         }
         if (slot.error_flag != 0 || slot.length > slot.buf.size()) {
-          if (slot.length > max_result_buffer_size_) {
+          if (slot.length > max_result_buffer_size) {
             return make_error(errc::buffer_limit_exceeded,
                               "mysql column length exceeds max_result_buffer_size",
                               0, std::string(sql));
@@ -601,8 +867,8 @@ class mysql {
           refetch.buffer_length =
               static_cast<unsigned long>(slot.overflow_buf.size());
           refetch.length = &fetched_len;
-          if (mysql_stmt_fetch_column(*stmt_res, &refetch, i, 0) != 0) {
-            return make_stmt_error(*stmt_res, errc::fetch_failed, sql);
+          if (mysql_stmt_fetch_column(stmt, &refetch, i, 0) != 0) {
+            return make_stmt_error(stmt, errc::fetch_failed, sql);
           }
           slot.overflow_buf.resize(static_cast<std::size_t>(fetched_len));
           slot.has_overflow = true;
@@ -613,7 +879,7 @@ class mysql {
       if (!rr) {
         return unexpected<error>(std::move(rr).error());
       }
-      if constexpr (std::same_as<decltype(rr), expected<bool, error>>) {
+      if constexpr (std::same_as<decltype(rr), result<bool>>) {
         if (!*rr) {
           break;
         }
@@ -623,112 +889,9 @@ class mysql {
     return {};
   }
 
- private:
-  struct stmt_guard {
-    MYSQL_STMT* stmt{nullptr};
-    ~stmt_guard() {
-      if (stmt) {
-        mysql_stmt_close(stmt);
-      }
-    }
-  };
-
-  struct res_guard {
-    MYSQL_RES* res{nullptr};
-    ~res_guard() {
-      if (res) {
-        mysql_free_result(res);
-      }
-    }
-  };
-
-  struct stmt_res_guard {
-    MYSQL_STMT* stmt{nullptr};
-    ~stmt_res_guard() {
-      if (stmt) {
-        mysql_stmt_free_result(stmt);
-      }
-    }
-  };
-
-  struct param_storage {
-    std::deque<signed char> bools;
-    std::deque<std::int64_t> i64s;
-    std::deque<std::uint64_t> u64s;
-    std::deque<double> doubles;
-    std::deque<std::string> strings;
-    std::deque<blob> blobs;
-    std::deque<unsigned long> lengths;
-    std::deque<detail::mysql_null_t> nulls;
-  };
-
-  [[nodiscard]] static unexpected<error> make_conn_error(MYSQL* conn, errc code,
-                                                         std::string_view sql) {
-    const unsigned int err_no = mysql_errno(conn);
-    const char* msg = mysql_error(conn);
-    return make_error(code, msg ? std::string(msg) : std::string{},
-                      static_cast<int>(err_no), std::string(sql));
-  }
-
-  [[nodiscard]] static unexpected<error> make_stmt_error(MYSQL_STMT* stmt,
-                                                         errc code,
-                                                         std::string_view sql) {
-    const unsigned int err_no = mysql_stmt_errno(stmt);
-    const char* msg = mysql_stmt_error(stmt);
-    return make_error(code, msg ? std::string(msg) : std::string{},
-                      static_cast<int>(err_no), std::string(sql));
-  }
-
-  [[nodiscard]] expected<void, error> exec_control_sql(const char* sql) {
-    if (!conn_) {
-      return make_error(errc::not_connected, "mysql connection is not open");
-    }
-    if (mysql_real_query(conn_, sql, static_cast<unsigned long>(std::strlen(sql))) !=
-        0) {
-      return make_conn_error(conn_, errc::transaction_failed, sql);
-    }
-    return {};
-  }
-
-  [[nodiscard]] expected<std::uint64_t, error> execute_unparameterized(
-      std::string_view sql) {
-    if (sql.size() >
-        static_cast<std::size_t>((std::numeric_limits<unsigned long>::max)())) {
-      return make_error(errc::invalid_sql, "SQL length exceeds unsigned long");
-    }
-    if (mysql_real_query(conn_, sql.data(),
-                         static_cast<unsigned long>(sql.size())) != 0) {
-      return make_conn_error(conn_, errc::execute_failed, sql);
-    }
-    const auto affected = mysql_affected_rows(conn_);
-    if (affected == static_cast<my_ulonglong>(-1)) {
-      return std::uint64_t{0};
-    }
-    return static_cast<std::uint64_t>(affected);
-  }
-
-  [[nodiscard]] expected<MYSQL_STMT*, error> prepare_stmt(
-      std::string_view sql) const {
-    if (sql.size() >
-        static_cast<std::size_t>((std::numeric_limits<unsigned long>::max)())) {
-      return make_error(errc::invalid_sql, "SQL length exceeds unsigned long");
-    }
-    MYSQL_STMT* stmt = mysql_stmt_init(conn_);
-    if (!stmt) {
-      return make_conn_error(conn_, errc::prepare_failed, sql);
-    }
-    if (mysql_stmt_prepare(stmt, sql.data(),
-                           static_cast<unsigned long>(sql.size())) != 0) {
-      auto err = make_stmt_error(stmt, errc::prepare_failed, sql);
-      mysql_stmt_close(stmt);
-      return err;
-    }
-    return stmt;
-  }
-
-  [[nodiscard]] expected<void, error> bind_and_execute(
+  [[nodiscard]] static result<void> bind_and_execute(
       MYSQL_STMT* stmt, std::span<const sql_value> params,
-      std::string_view sql) const {
+      std::string_view sql) {
     const unsigned long expected_cnt = mysql_stmt_param_count(stmt);
     if (static_cast<std::size_t>(expected_cnt) != params.size()) {
       return make_error(errc::bind_failed,
@@ -828,9 +991,10 @@ class mysql {
     return {};
   }
 
-  MYSQL* conn_{nullptr};
+  std::shared_ptr<detail::mysql_conn_holder> holder_{};
+  std::shared_ptr<bool> alive_{};
   bool in_transaction_{false};
-  unsigned long max_result_buffer_size_{64UL * 1024UL * 1024UL};
+  unsigned long max_result_buffer_size_{16UL * 1024UL * 1024UL};
 };
 
 }  // namespace ormcxx

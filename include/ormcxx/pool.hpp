@@ -34,14 +34,14 @@ class connection_pool {
 
   struct pool_state {
     pool_options pool_opts;
-    connect_options conn_opts;
+    typename Backend::options conn_opts;
     std::mutex mutex;
     std::condition_variable cv;
     std::deque<idle_entry> idle;
     std::size_t leased{0};
     bool closed{false};
 
-    pool_state(pool_options p, connect_options c)
+    pool_state(pool_options p, typename Backend::options c)
         : pool_opts(p), conn_opts(std::move(c)) {
       if (pool_opts.max_size == 0) {
         pool_opts.max_size = 1;
@@ -120,10 +120,10 @@ class connection_pool {
     std::weak_ptr<pool_state> state_{};
   };
 
-  connection_pool(pool_options pool_opts, connect_options conn_opts)
+  connection_pool(pool_options pool_opts, typename Backend::options conn_opts)
       : state_(std::make_shared<pool_state>(pool_opts, std::move(conn_opts))) {}
 
-  explicit connection_pool(connect_options conn_opts)
+  explicit connection_pool(typename Backend::options conn_opts)
       : connection_pool(pool_options{}, std::move(conn_opts)) {}
 
   ~connection_pool() { close(); }
@@ -264,12 +264,11 @@ class connection_pool {
  private:
   [[nodiscard]] expected<std::unique_ptr<db<Backend>>, error>
   open_new_connection() {
-    auto conn = std::make_unique<db<Backend>>();
-    auto r = conn->open(state_->conn_opts);
-    if (!r) {
-      return unexpected<error>(std::move(r).error());
+    auto opened = db<Backend>::open(state_->conn_opts);
+    if (!opened) {
+      return unexpected<error>(std::move(opened).error());
     }
-    return conn;
+    return std::make_unique<db<Backend>>(std::move(*opened));
   }
 
   void release_failed_slot() noexcept {

@@ -147,21 +147,20 @@ ORMCXX_TABLE(duckdb_entities::MacroNote, "macro_notes",
              ORMCXX_FIELD(tag));
 
 TEST_CASE("duckdb compile-time concept, lifecycle, and shared memory db") {
+  static_assert(!std::default_initializable<ormcxx::db<ormcxx::duckdb>>);
   static_assert(ormcxx::db_backend<ormcxx::duckdb>);
+  static_assert(ormcxx::executor<ormcxx::db<ormcxx::duckdb>>);
+  static_assert(ormcxx::executor<ormcxx::tx<ormcxx::duckdb>>);
   static_assert(ormcxx::duckdb::dialect_v == ormcxx::dialect_kind::duckdb);
 
-  ormcxx::db<ormcxx::duckdb> db;
-  CHECK(!db.is_open());
-
-  auto not_conn = db.ping();
-  CHECK(!not_conn.has_value());
-  CHECK(not_conn.error().code == ormcxx::errc::not_connected);
-
-  auto empty_path = db.open("");
+  auto empty_path = ormcxx::duckdb::open("");
   CHECK(!empty_path.has_value());
   CHECK(empty_path.error().code == ormcxx::errc::invalid_argument);
 
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::duckdb::open(
+      ormcxx::duckdb::options{.path = ":memory:", .threads = 2});
+  REQUIRE(db_res.has_value());
+  auto db = std::move(*db_res);
   CHECK(db.is_open());
   CHECK(db.ping().has_value());
 
@@ -173,8 +172,9 @@ TEST_CASE("duckdb compile-time concept, lifecycle, and shared memory db") {
   REQUIRE(db.create_table<duckdb_entities::PoolEvent>().has_value());
   REQUIRE(db.insert(duckdb_entities::PoolEvent{1, 1, "hello"}).has_value());
 
-  ormcxx::db<ormcxx::duckdb> db2;
-  REQUIRE(db2.backend().open_shared(db.backend()).has_value());
+  auto db2_res = ormcxx::duckdb::open_shared(db);
+  REQUIRE(db2_res.has_value());
+  auto& db2 = *db2_res;
   auto count_res = db2.from<duckdb_entities::PoolEvent>().count();
   REQUIRE(count_res.has_value());
   CHECK(*count_res == 1);
@@ -182,6 +182,7 @@ TEST_CASE("duckdb compile-time concept, lifecycle, and shared memory db") {
   db2.close();
   db.close();
   CHECK(!db.is_open());
+  CHECK(db.ping().error().code == ormcxx::errc::not_connected);
 }
 
 TEST_CASE("duckdb CRUD, batch, upsert, partial update, remove, and drop") {
@@ -191,8 +192,9 @@ TEST_CASE("duckdb CRUD, batch, upsert, partial update, remove, and drop") {
   using duckdb_entities::TagPair;
   using duckdb_entities::User;
 
-  ormcxx::db<ormcxx::duckdb> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::duckdb::open();
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<User>().has_value());
   REQUIRE(db.create_table<CompositeKv>().has_value());
   REQUIRE(db.create_table<TagPair>().has_value());
@@ -279,8 +281,9 @@ TEST_CASE("duckdb CRUD, batch, upsert, partial update, remove, and drop") {
 TEST_CASE("duckdb all data types roundtrip including full uint64_t and NULL") {
   using duckdb_entities::AllTypes;
 
-  ormcxx::db<ormcxx::duckdb> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::duckdb::open();
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<AllTypes>().has_value());
 
   AllTypes src{};
@@ -355,8 +358,9 @@ TEST_CASE("duckdb fluent DSL, joins, hugeint aggregates, and raw SQL") {
   using duckdb_entities::Status;
   using duckdb_entities::User;
 
-  ormcxx::db<ormcxx::duckdb> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::duckdb::open();
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<User>().has_value());
   REQUIRE(db.create_table<Order>().has_value());
 
@@ -458,40 +462,61 @@ TEST_CASE("duckdb transactions and optional macro error propagation") {
   using ormcxx::col;
   using duckdb_entities::MacroNote;
 
-  ormcxx::db<ormcxx::duckdb> db;
-  REQUIRE(db.open(":memory:").has_value());
+  auto db_res = ormcxx::duckdb::open();
+  REQUIRE(db_res.has_value());
+  auto& db = *db_res;
   REQUIRE(db.create_table<MacroNote>().has_value());
 
-  // scoped_transaction rollback on scope exit
+  // scoped tx rollback on scope exit
   {
     auto tx = db.begin_transaction();
     REQUIRE(tx.has_value());
-    REQUIRE(db.insert(MacroNote{0, "ephemeral", std::nullopt}).has_value());
+    REQUIRE(tx->insert(MacroNote{0, "ephemeral", std::nullopt}).has_value());
   }
   CHECK(db.from<MacroNote>().count().value() == 0);
 
-  // transaction() closure with ORMCXX_TRY_ASSIGN / ORMCXX_TRY
-  auto tx_ok = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
-    ORMCXX_TRY_ASSIGN(auto nid,
-                      db.insert_id(MacroNote{0, "alpha", "work"}));
-    ORMCXX_TRY(db.update<&MacroNote::tag>(MacroNote{nid, "", "done"}));
-    return {};
-  });
+  // transaction() closure with tx& and ORMCXX_TRY_ASSIGN / ORMCXX_TRY
+  auto tx_ok = db.transaction(
+      [&](ormcxx::tx<ormcxx::duckdb>& tx) -> ormcxx::result<void> {
+        ORMCXX_TRY_ASSIGN(auto nid,
+                          tx.insert_id(MacroNote{0, "alpha", "work"}));
+        ORMCXX_TRY(tx.update<&MacroNote::tag>(MacroNote{nid, "", "done"}));
+        return {};
+      });
   REQUIRE(tx_ok.has_value());
 
   // Duplicate unique title aborts via ORMCXX_TRY and rolls back cleanly.
-  auto tx_fail = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
-    ORMCXX_TRY(db.insert(MacroNote{0, "beta", std::nullopt}));
-    ORMCXX_TRY(db.insert(MacroNote{0, "alpha", std::nullopt}));
+  auto tx_fail = db.transaction([&](auto& tx) -> ormcxx::result<void> {
+    ORMCXX_TRY(tx.insert(MacroNote{0, "beta", std::nullopt}));
+    ORMCXX_TRY(tx.insert(MacroNote{0, "alpha", std::nullopt}));
     return {};
   });
   REQUIRE(!tx_fail.has_value());
+
+  // Prepare + find/patch/erase on DuckDB
+  auto prep_note = db.prepare(
+      db.from<MacroNote>().where(col<&MacroNote::title> == ormcxx::arg<std::string_view>));
+  REQUIRE(prep_note.has_value());
+  auto found_alpha = prep_note->one("alpha");
+  REQUIRE(found_alpha.has_value());
+  REQUIRE(found_alpha->has_value());
+  CHECK((*found_alpha)->tag == std::optional<std::string>{"done"});
+
+  CHECK(db.patch<MacroNote>((*found_alpha)->id,
+                            ormcxx::set<&MacroNote::tag>("patched"))
+            .value() == 1);
+  CHECK(db.find<MacroNote>((*found_alpha)->id).value()->tag ==
+        std::optional<std::string>{"patched"});
+  CHECK(db.patch<MacroNote>((*found_alpha)->id,
+                            ormcxx::set<&MacroNote::tag>("done"))
+            .value() == 1);
 
   auto notes = db.from<MacroNote>().order_by(col<&MacroNote::id>.asc()).all();
   REQUIRE(notes.has_value());
   REQUIRE(notes->size() == 1);
   CHECK(notes->front().title == "alpha");
   CHECK(notes->front().tag == std::optional<std::string>{"done"});
+  CHECK(db.erase<MacroNote>(999).value() == 0);
 }
 
 TEST_CASE("duckdb file-backed connection_pool multi-threaded stress") {
@@ -511,7 +536,7 @@ TEST_CASE("duckdb file-backed connection_pool multi-threaded stress") {
             .acquire_timeout = std::chrono::milliseconds(5000),
             .validate_on_acquire = true,
         },
-        ormcxx::connect_options{.database = tmp_path.string()});
+        ormcxx::duckdb::options{.path = tmp_path.string()});
     REQUIRE(pool.init().has_value());
     REQUIRE(pool.idle_count() == 2);
 
@@ -566,7 +591,7 @@ TEST_CASE("duckdb file-backed connection_pool multi-threaded stress") {
               .max_size = 1,
               .acquire_timeout = std::chrono::milliseconds(40),
           },
-          ormcxx::connect_options{.database = tmp_path.string()});
+          ormcxx::duckdb::options{.path = tmp_path.string()});
       REQUIRE(tiny_pool.init().has_value());
 
       auto c1 = tiny_pool.acquire();

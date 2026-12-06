@@ -64,13 +64,17 @@ struct refl::meta_config<mysql_entities::Ledger> {
 
 namespace {
 
-std::optional<ormcxx::connect_options> load_mysql_options() {
+static_assert(!std::default_initializable<ormcxx::db<ormcxx::mysql>>);
+static_assert(ormcxx::executor<ormcxx::db<ormcxx::mysql>>);
+static_assert(ormcxx::executor<ormcxx::tx<ormcxx::mysql>>);
+
+std::optional<ormcxx::mysql::options> load_mysql_options() {
   const char* host = std::getenv("ORMCXX_MYSQL_HOST");
   const char* db = std::getenv("ORMCXX_MYSQL_DB");
   if (!host && !db) {
     return std::nullopt;
   }
-  ormcxx::connect_options opts;
+  ormcxx::mysql::options opts;
   opts.host = host ? host : "127.0.0.1";
   if (const char* u = std::getenv("ORMCXX_MYSQL_USER")) {
     opts.user = u;
@@ -96,16 +100,14 @@ std::optional<ormcxx::connect_options> load_mysql_options() {
 TEST_CASE("mysql compile-time concept conformance") {
   static_assert(ormcxx::db_backend<ormcxx::mysql>);
   static_assert(ormcxx::mysql::dialect_v == ormcxx::dialect_kind::mysql);
-  ormcxx::db<ormcxx::mysql> db;
-  CHECK(!db.is_open());
-  auto ping_res = db.ping();
-  CHECK(!ping_res.has_value());
-  CHECK(ping_res.error().code == ormcxx::errc::not_connected);
+  auto bad = ormcxx::mysql::open(
+      {.host = "127.0.0.1", .database = "missing", .port = 1, .timeout_seconds = 1});
+  CHECK(!bad.has_value());
 }
 
 #define ORMCXX_REQUIRE_OK(res_expr)                                          \
   do {                                                                       \
-    auto _ormcxx_res = (res_expr);                                           \
+    const auto& _ormcxx_res = (res_expr);                                    \
     if (!_ormcxx_res.has_value()) {                                          \
       FAIL(_ormcxx_res.error().describe());                                  \
     }                                                                        \
@@ -121,10 +123,13 @@ TEST_CASE("mysql end-to-end integration") {
   using mysql_entities::Account;
   using mysql_entities::Ledger;
   using mysql_entities::Role;
+  using ormcxx::arg;
   using ormcxx::col;
+  using ormcxx::set;
 
-  ormcxx::db<ormcxx::mysql> db;
-  ORMCXX_REQUIRE_OK(db.open(*opts));
+  auto db_res = ormcxx::mysql::open(*opts);
+  ORMCXX_REQUIRE_OK(db_res);
+  auto& db = *db_res;
   ORMCXX_REQUIRE_OK(db.ping());
 
   ORMCXX_REQUIRE_OK(db.drop_table<Ledger>());
@@ -148,9 +153,20 @@ TEST_CASE("mysql end-to-end integration") {
   ORMCXX_REQUIRE_OK(db.upsert(Account{*id1, "alice", "new@ex.com", true,
                                       Role::Admin, "200.00", {}, "2026-12-06"}));
 
-  Account partial{*id1, "ignored", std::nullopt, true, Role::User, "999.99", {},
-                  "2026-12-06"};
-  ORMCXX_REQUIRE_OK(db.update<&Account::balance>(partial));
+  ORMCXX_REQUIRE_OK(db.patch<Account>(*id1, set<&Account::balance>("999.99")));
+
+  auto by_pk = db.find<Account>(*id1);
+  ORMCXX_REQUIRE_OK(by_pk);
+  REQUIRE(by_pk->has_value());
+  CHECK((*by_pk)->name == "alice");
+
+  auto prep_q =
+      db.prepare(db.from<Account>().where(col<&Account::id> == arg<std::int64_t>));
+  ORMCXX_REQUIRE_OK(prep_q);
+  auto pq_one = prep_q->one(*id1);
+  ORMCXX_REQUIRE_OK(pq_one);
+  REQUIRE(pq_one->has_value());
+  CHECK((*pq_one)->balance == ormcxx::decimal<12, 2>{"999.99"});
 
   auto fetched =
       db.from<Account>().where(col<&Account::id> == *id1).one();
@@ -173,13 +189,15 @@ TEST_CASE("mysql end-to-end integration") {
   CHECK(std::get<0>(joined->front()) == "alice");
   CHECK(std::get<1>(joined->front()) == std::optional<std::int64_t>{300});
 
-  auto tx_res = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
+  auto tx_res = db.transaction([&](auto& tx) -> ormcxx::result<void> {
     ORMCXX_REQUIRE_OK(
-        db.execute("DELETE FROM ormcxx_test_ledgers WHERE account_id = ?", *id1));
+        tx.execute("DELETE FROM ormcxx_test_ledgers WHERE account_id = ?", *id1));
     return ormcxx::make_error(ormcxx::errc::execute_failed, "rollback check");
   });
   CHECK(!tx_res.has_value());
   CHECK(db.from<Ledger>().count().value() == 1);
+
+  ORMCXX_REQUIRE_OK(db.erase<Ledger>(1));
 
   ormcxx::connection_pool<ormcxx::mysql> pool(
       ormcxx::pool_options{.min_size = 1, .max_size = 2}, *opts);

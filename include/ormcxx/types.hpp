@@ -80,16 +80,6 @@ struct decimal : detail::text_value_base<decimal<Precision, Scale>> {
   using detail::text_value_base<decimal<Precision, Scale>>::text_value_base;
 };
 
-struct connect_options {
-  std::string host{"127.0.0.1"};
-  std::string user{};
-  std::string password{};
-  std::string database{};
-  std::uint16_t port{0};
-  int timeout_seconds{5};
-  std::string charset{"utf8mb4"};
-};
-
 template <typename T>
 struct is_optional : std::false_type {};
 

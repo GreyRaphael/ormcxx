@@ -3,9 +3,11 @@
 #include <sqlite3.h>
 
 #include <charconv>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -187,6 +189,113 @@ class sqlite {
  public:
   static constexpr dialect_kind dialect_v = dialect_kind::sqlite;
 
+  struct options {
+    std::string path{":memory:"};
+    bool read_only{false};
+    bool create_if_missing{true};
+    int busy_timeout_ms{5000};
+    bool foreign_keys{true};
+    bool wal_mode{false};
+  };
+
+  class prepared_statement {
+   public:
+    prepared_statement(const prepared_statement&) = delete;
+    prepared_statement& operator=(const prepared_statement&) = delete;
+
+    prepared_statement(prepared_statement&& other) noexcept
+        : db_(std::exchange(other.db_, nullptr)),
+          stmt_(std::exchange(other.stmt_, nullptr)),
+          alive_(std::move(other.alive_)),
+          sql_(std::move(other.sql_)) {}
+
+    prepared_statement& operator=(prepared_statement&& other) noexcept {
+      if (this != &other) {
+        finalize();
+        db_ = std::exchange(other.db_, nullptr);
+        stmt_ = std::exchange(other.stmt_, nullptr);
+        alive_ = std::move(other.alive_);
+        sql_ = std::move(other.sql_);
+      }
+      return *this;
+    }
+
+    ~prepared_statement() { finalize(); }
+
+    [[nodiscard]] result<std::uint64_t> execute(
+        std::span<const sql_value> params) {
+      if (!is_usable()) {
+        return make_error(errc::not_connected,
+                          "sqlite prepared statement is no longer active");
+      }
+      stmt_reset_guard reset{stmt_};
+      return sqlite::exec_stmt_once(db_, stmt_, params, sql_);
+    }
+
+    template <typename RowCallback>
+    [[nodiscard]] result<void> query_rows(std::span<const sql_value> params,
+                                          RowCallback&& on_row) {
+      if (!is_usable()) {
+        return make_error(errc::not_connected,
+                          "sqlite prepared statement is no longer active");
+      }
+      stmt_reset_guard reset{stmt_};
+      return sqlite::query_stmt_rows(db_, stmt_, params, sql_,
+                                     std::forward<RowCallback>(on_row));
+    }
+
+   private:
+    friend class sqlite;
+
+    struct stmt_reset_guard {
+      sqlite3_stmt* stmt{nullptr};
+      ~stmt_reset_guard() {
+        if (stmt) {
+          sqlite3_reset(stmt);
+          sqlite3_clear_bindings(stmt);
+        }
+      }
+    };
+
+    prepared_statement(sqlite3* db, sqlite3_stmt* stmt,
+                       std::shared_ptr<bool> alive, std::string sql) noexcept
+        : db_(db),
+          stmt_(stmt),
+          alive_(std::move(alive)),
+          sql_(std::move(sql)) {}
+
+    [[nodiscard]] bool is_usable() const noexcept {
+      return stmt_ != nullptr && db_ != nullptr && alive_ && *alive_;
+    }
+
+    void finalize() noexcept {
+      if (stmt_) {
+        sqlite3_finalize(stmt_);
+        stmt_ = nullptr;
+      }
+      db_ = nullptr;
+      alive_.reset();
+    }
+
+    sqlite3* db_{nullptr};
+    sqlite3_stmt* stmt_{nullptr};
+    std::shared_ptr<bool> alive_{};
+    std::string sql_{};
+  };
+
+  template <typename Self = sqlite>
+  [[nodiscard]] static result<db<Self>> open(const options& opts = {}) {
+    return db<Self>::open(opts);
+  }
+
+  template <typename Path, typename Self = sqlite>
+    requires std::convertible_to<Path, std::string_view>
+  [[nodiscard]] static result<db<Self>> open(const Path& path) {
+    options opts;
+    opts.path = std::string(path);
+    return db<Self>::open(opts);
+  }
+
   sqlite() = default;
 
   ~sqlite() { close(); }
@@ -195,30 +304,40 @@ class sqlite {
   sqlite& operator=(const sqlite&) = delete;
 
   sqlite(sqlite&& other) noexcept
-      : db_(std::exchange(other.db_, nullptr)) {}
+      : db_(std::exchange(other.db_, nullptr)),
+        alive_(std::move(other.alive_)) {}
 
   sqlite& operator=(sqlite&& other) noexcept {
     if (this != &other) {
       close();
       db_ = std::exchange(other.db_, nullptr);
+      alive_ = std::move(other.alive_);
     }
     return *this;
   }
 
-  [[nodiscard]] expected<void, error> open(const connect_options& opts) {
-    if (opts.database.empty()) {
+  [[nodiscard]] result<void> open_backend(const options& opts) {
+    if (opts.path.empty()) {
       return make_error(errc::invalid_argument,
                         "sqlite database path cannot be empty");
     }
     close();
 
+    int flags = SQLITE_OPEN_URI;
+    if (opts.read_only) {
+      flags |= SQLITE_OPEN_READONLY;
+    }
+    else {
+      flags |= SQLITE_OPEN_READWRITE;
+      if (opts.create_if_missing) {
+        flags |= SQLITE_OPEN_CREATE;
+      }
+    }
+
     sqlite3* raw = nullptr;
-    const int rc = sqlite3_open_v2(
-        opts.database.c_str(), &raw,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr);
+    const int rc = sqlite3_open_v2(opts.path.c_str(), &raw, flags, nullptr);
     if (rc != SQLITE_OK) {
-      std::string msg =
-          raw ? sqlite3_errmsg(raw) : sqlite3_errstr(rc);
+      std::string msg = raw ? sqlite3_errmsg(raw) : sqlite3_errstr(rc);
       if (raw) {
         sqlite3_close_v2(raw);
       }
@@ -226,14 +345,30 @@ class sqlite {
     }
 
     db_ = raw;
-    if (opts.timeout_seconds > 0) {
-      const int ms = opts.timeout_seconds * 1000;
-      (void)sqlite3_busy_timeout(db_, ms);
+    alive_ = std::make_shared<bool>(true);
+    if (opts.busy_timeout_ms > 0) {
+      (void)sqlite3_busy_timeout(db_, opts.busy_timeout_ms);
+    }
+    if (opts.foreign_keys) {
+      if (auto r = exec_simple("PRAGMA foreign_keys = ON"); !r) {
+        close();
+        return r;
+      }
+    }
+    if (opts.wal_mode && !opts.read_only) {
+      if (auto r = exec_simple("PRAGMA journal_mode = WAL"); !r) {
+        close();
+        return r;
+      }
     }
     return {};
   }
 
   void close() noexcept {
+    if (alive_) {
+      *alive_ = false;
+      alive_.reset();
+    }
     if (db_) {
       sqlite3_close_v2(db_);
       db_ = nullptr;
@@ -242,7 +377,7 @@ class sqlite {
 
   [[nodiscard]] bool is_open() const noexcept { return db_ != nullptr; }
 
-  [[nodiscard]] expected<void, error> ping() {
+  [[nodiscard]] result<void> ping() {
     if (!db_) {
       return make_error(errc::not_connected, "sqlite connection is not open");
     }
@@ -250,22 +385,31 @@ class sqlite {
     const int rc = sqlite3_prepare_v2(db_, "SELECT 1", 8, &stmt, nullptr);
     stmt_guard guard{stmt};
     if (rc != SQLITE_OK) {
-      return make_sqlite_error(errc::backend_error, rc, "SELECT 1");
+      return make_sqlite_error(db_, errc::backend_error, rc, "SELECT 1");
     }
     const int step_rc = sqlite3_step(stmt);
     if (step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) {
-      return make_sqlite_error(errc::backend_error, step_rc, "SELECT 1");
+      return make_sqlite_error(db_, errc::backend_error, step_rc, "SELECT 1");
     }
     return {};
   }
 
-  [[nodiscard]] expected<void, error> begin() { return exec_simple("BEGIN"); }
-  [[nodiscard]] expected<void, error> commit() { return exec_simple("COMMIT"); }
-  [[nodiscard]] expected<void, error> rollback() {
-    return exec_simple("ROLLBACK");
+  [[nodiscard]] result<void> begin() { return exec_simple("BEGIN"); }
+  [[nodiscard]] result<void> commit() { return exec_simple("COMMIT"); }
+  [[nodiscard]] result<void> rollback() { return exec_simple("ROLLBACK"); }
+
+  [[nodiscard]] result<prepared_statement> prepare(std::string_view sql) {
+    if (!db_) {
+      return make_error(errc::not_connected, "sqlite connection is not open");
+    }
+    auto stmt_res = prepare_stmt(db_, sql);
+    if (!stmt_res) {
+      return unexpected<error>(std::move(stmt_res).error());
+    }
+    return prepared_statement(db_, *stmt_res, alive_, std::string(sql));
   }
 
-  [[nodiscard]] expected<std::uint64_t, error> execute(
+  [[nodiscard]] result<std::uint64_t> execute(
       std::string_view sql, std::span<const sql_value> params) {
     if (!db_) {
       return make_error(errc::not_connected, "sqlite connection is not open");
@@ -273,23 +417,15 @@ class sqlite {
     if (params.empty()) {
       return execute_unparameterized(sql);
     }
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(db_, sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
     stmt_guard guard{*stmt_res};
-    auto bind_res = bind_params(*stmt_res, params, sql);
-    if (!bind_res) {
-      return unexpected<error>(std::move(bind_res).error());
-    }
-    const int rc = sqlite3_step(*stmt_res);
-    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
-      return make_sqlite_error(errc::execute_failed, rc, sql);
-    }
-    return static_cast<std::uint64_t>(sqlite3_changes(db_));
+    return exec_stmt_once(db_, *stmt_res, params, sql);
   }
 
-  [[nodiscard]] expected<std::int64_t, error> execute_insert_id(
+  [[nodiscard]] result<std::int64_t> execute_insert_id(
       std::string_view sql, std::span<const sql_value> params) {
     auto res = execute(sql, params);
     if (!res) {
@@ -298,7 +434,7 @@ class sqlite {
     return static_cast<std::int64_t>(sqlite3_last_insert_rowid(db_));
   }
 
-  [[nodiscard]] expected<std::uint64_t, error> execute_batch(
+  [[nodiscard]] result<std::uint64_t> execute_batch(
       std::string_view sql,
       std::span<const std::vector<sql_value>> batch_params) {
     if (!db_) {
@@ -308,7 +444,7 @@ class sqlite {
       return std::uint64_t{0};
     }
 
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(db_, sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
@@ -324,22 +460,14 @@ class sqlite {
 
     std::uint64_t total_changes = 0;
     for (const auto& row_params : batch_params) {
-      auto bind_res = bind_params(*stmt_res, row_params, sql);
-      if (!bind_res) {
+      auto exec_res = exec_stmt_once(db_, *stmt_res, row_params, sql);
+      if (!exec_res) {
         if (started_tx) {
           (void)rollback();
         }
-        return unexpected<error>(std::move(bind_res).error());
+        return exec_res;
       }
-      const int rc = sqlite3_step(*stmt_res);
-      if (rc != SQLITE_DONE) {
-        auto err = make_sqlite_error(errc::execute_failed, rc, sql);
-        if (started_tx) {
-          (void)rollback();
-        }
-        return unexpected<error>(std::move(err));
-      }
-      total_changes += static_cast<std::uint64_t>(sqlite3_changes(db_));
+      total_changes += *exec_res;
       sqlite3_reset(*stmt_res);
       sqlite3_clear_bindings(*stmt_res);
     }
@@ -355,45 +483,19 @@ class sqlite {
   }
 
   template <typename RowCallback>
-  [[nodiscard]] expected<void, error> query_rows(
-      std::string_view sql, std::span<const sql_value> params,
-      RowCallback&& on_row) {
+  [[nodiscard]] result<void> query_rows(std::string_view sql,
+                                        std::span<const sql_value> params,
+                                        RowCallback&& on_row) {
     if (!db_) {
       return make_error(errc::not_connected, "sqlite connection is not open");
     }
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(db_, sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
     stmt_guard guard{*stmt_res};
-
-    auto bind_res = bind_params(*stmt_res, params, sql);
-    if (!bind_res) {
-      return bind_res;
-    }
-
-    detail::sqlite_row_reader reader(*stmt_res);
-    while (true) {
-      const int rc = sqlite3_step(*stmt_res);
-      if (rc == SQLITE_ROW) {
-        auto rr = on_row(reader);
-        if (!rr) {
-          return unexpected<error>(std::move(rr).error());
-        }
-        if constexpr (std::same_as<decltype(rr), expected<bool, error>>) {
-          if (!*rr) {
-            break;
-          }
-        }
-      }
-      else if (rc == SQLITE_DONE) {
-        break;
-      }
-      else {
-        return make_sqlite_error(errc::fetch_failed, rc, sql);
-      }
-    }
-    return {};
+    return query_stmt_rows(db_, *stmt_res, params, sql,
+                           std::forward<RowCallback>(on_row));
   }
 
  private:
@@ -406,14 +508,14 @@ class sqlite {
     }
   };
 
-  [[nodiscard]] unexpected<error> make_sqlite_error(errc code, int rc,
-                                                    std::string_view sql) const {
-    const char* msg = db_ ? sqlite3_errmsg(db_) : sqlite3_errstr(rc);
+  [[nodiscard]] static unexpected<error> make_sqlite_error(
+      sqlite3* db, errc code, int rc, std::string_view sql) {
+    const char* msg = db ? sqlite3_errmsg(db) : sqlite3_errstr(rc);
     return make_error(code, msg ? std::string(msg) : std::string{}, rc,
                       std::string(sql));
   }
 
-  [[nodiscard]] expected<void, error> exec_simple(const char* sql) {
+  [[nodiscard]] result<void> exec_simple(const char* sql) {
     if (!db_) {
       return make_error(errc::not_connected, "sqlite connection is not open");
     }
@@ -429,17 +531,17 @@ class sqlite {
     return {};
   }
 
-  [[nodiscard]] expected<sqlite3_stmt*, error> prepare_stmt(
-      std::string_view sql) const {
+  [[nodiscard]] static result<sqlite3_stmt*> prepare_stmt(sqlite3* db,
+                                                          std::string_view sql) {
     if (sql.size() >
         static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
       return make_error(errc::invalid_sql, "SQL length exceeds int max");
     }
     sqlite3_stmt* stmt = nullptr;
     const int rc = sqlite3_prepare_v2(
-        db_, sql.data(), static_cast<int>(sql.size()), &stmt, nullptr);
+        db, sql.data(), static_cast<int>(sql.size()), &stmt, nullptr);
     if (rc != SQLITE_OK) {
-      return make_sqlite_error(errc::prepare_failed, rc, sql);
+      return make_sqlite_error(db, errc::prepare_failed, rc, sql);
     }
     if (!stmt) {
       return make_error(errc::invalid_sql, "empty SQL statement", 0,
@@ -448,7 +550,54 @@ class sqlite {
     return stmt;
   }
 
-  [[nodiscard]] expected<std::uint64_t, error> execute_unparameterized(
+  [[nodiscard]] static result<std::uint64_t> exec_stmt_once(
+      sqlite3* db, sqlite3_stmt* stmt, std::span<const sql_value> params,
+      std::string_view sql) {
+    auto bind_res = bind_params(db, stmt, params, sql);
+    if (!bind_res) {
+      return unexpected<error>(std::move(bind_res).error());
+    }
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+      return make_sqlite_error(db, errc::execute_failed, rc, sql);
+    }
+    return static_cast<std::uint64_t>(sqlite3_changes(db));
+  }
+
+  template <typename RowCallback>
+  [[nodiscard]] static result<void> query_stmt_rows(
+      sqlite3* db, sqlite3_stmt* stmt, std::span<const sql_value> params,
+      std::string_view sql, RowCallback&& on_row) {
+    auto bind_res = bind_params(db, stmt, params, sql);
+    if (!bind_res) {
+      return bind_res;
+    }
+
+    detail::sqlite_row_reader reader(stmt);
+    while (true) {
+      const int rc = sqlite3_step(stmt);
+      if (rc == SQLITE_ROW) {
+        auto rr = on_row(reader);
+        if (!rr) {
+          return unexpected<error>(std::move(rr).error());
+        }
+        if constexpr (std::same_as<decltype(rr), result<bool>>) {
+          if (!*rr) {
+            break;
+          }
+        }
+      }
+      else if (rc == SQLITE_DONE) {
+        break;
+      }
+      else {
+        return make_sqlite_error(db, errc::fetch_failed, rc, sql);
+      }
+    }
+    return {};
+  }
+
+  [[nodiscard]] result<std::uint64_t> execute_unparameterized(
       std::string_view sql) {
     const char* cursor = sql.data();
     const char* end = sql.data() + sql.size();
@@ -465,7 +614,7 @@ class sqlite {
                                         &stmt, &tail);
       stmt_guard guard{stmt};
       if (rc != SQLITE_OK) {
-        return make_sqlite_error(errc::prepare_failed, rc, sql);
+        return make_sqlite_error(db_, errc::prepare_failed, rc, sql);
       }
       if (!stmt) {
         break;
@@ -480,7 +629,7 @@ class sqlite {
         step_rc = sqlite3_step(stmt);
       } while (step_rc == SQLITE_ROW);
       if (step_rc != SQLITE_DONE) {
-        return make_sqlite_error(errc::execute_failed, step_rc, sql);
+        return make_sqlite_error(db_, errc::execute_failed, step_rc, sql);
       }
       total_changes += static_cast<std::uint64_t>(sqlite3_changes(db_));
       cursor = tail ? tail : end;
@@ -488,9 +637,9 @@ class sqlite {
     return total_changes;
   }
 
-  [[nodiscard]] expected<void, error> bind_params(
-      sqlite3_stmt* stmt, std::span<const sql_value> params,
-      std::string_view sql) const {
+  [[nodiscard]] static result<void> bind_params(
+      sqlite3* db, sqlite3_stmt* stmt, std::span<const sql_value> params,
+      std::string_view sql) {
     const int expected_count = sqlite3_bind_parameter_count(stmt);
     if (expected_count < 0 ||
         static_cast<std::size_t>(expected_count) != params.size()) {
@@ -553,13 +702,14 @@ class sqlite {
           return make_error(errc::bind_failed, std::move(extra_msg), rc,
                             std::string(sql));
         }
-        return make_sqlite_error(errc::bind_failed, rc, sql);
+        return make_sqlite_error(db, errc::bind_failed, rc, sql);
       }
     }
     return {};
   }
 
   sqlite3* db_{nullptr};
+  std::shared_ptr<bool> alive_{};
 };
 
 }  // namespace ormcxx

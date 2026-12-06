@@ -1558,6 +1558,9 @@ template <entity_type T, typename Tables, typename ProjTables, typename DB,
           typename HavingParams = std::tuple<>>
 class select_query {
  public:
+  using row_type = RowT;
+  using tables_type = Tables;
+  using proj_tables_type = ProjTables;
   using params_type =
       detail::tuple_cat_t<JoinParams,
                           detail::tuple_cat_t<WhereParams, HavingParams>>;

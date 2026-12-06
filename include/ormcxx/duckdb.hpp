@@ -10,6 +10,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +37,17 @@ namespace detail {
 
 struct duckdb_instance {
   duckdb_database handle{nullptr};
+};
+
+struct duckdb_conn_holder {
+  std::shared_ptr<duckdb_instance> db{};
+  duckdb_connection conn{nullptr};
+
+  ~duckdb_conn_holder() {
+    if (conn) {
+      duckdb_disconnect(&conn);
+    }
+  }
 };
 
 class duckdb_instance_registry {
@@ -95,10 +107,10 @@ class duckdb_instance_registry {
   }
 
   [[nodiscard]] static expected<std::shared_ptr<duckdb_instance>, error>
-  open_isolated(const char* path) {
+  open_isolated(const char* path, duckdb_config cfg = nullptr) {
     duckdb_database raw = nullptr;
     char* errmsg = nullptr;
-    if (duckdb_open_ext(path, &raw, nullptr, &errmsg) == DuckDBError) {
+    if (duckdb_open_ext(path, &raw, cfg, &errmsg) == DuckDBError) {
       std::string msg = errmsg ? std::string(errmsg) : "duckdb_open_ext failed";
       if (errmsg) {
         duckdb_free(errmsg);
@@ -752,6 +764,120 @@ class duckdb {
  public:
   static constexpr dialect_kind dialect_v = dialect_kind::duckdb;
 
+  struct options {
+    std::string path{":memory:"};
+    bool read_only{false};
+    std::size_t threads{0};
+    std::string memory_limit{};
+  };
+
+  class prepared_statement {
+   public:
+    prepared_statement(const prepared_statement&) = delete;
+    prepared_statement& operator=(const prepared_statement&) = delete;
+
+    prepared_statement(prepared_statement&& other) noexcept
+        : holder_(std::move(other.holder_)),
+          alive_(std::move(other.alive_)),
+          stmt_(std::exchange(other.stmt_, nullptr)),
+          sql_(std::move(other.sql_)) {}
+
+    prepared_statement& operator=(prepared_statement&& other) noexcept {
+      if (this != &other) {
+        destroy();
+        holder_ = std::move(other.holder_);
+        alive_ = std::move(other.alive_);
+        stmt_ = std::exchange(other.stmt_, nullptr);
+        sql_ = std::move(other.sql_);
+      }
+      return *this;
+    }
+
+    ~prepared_statement() { destroy(); }
+
+    [[nodiscard]] result<std::uint64_t> execute(
+        std::span<const sql_value> params) {
+      if (!is_usable()) {
+        return make_error(errc::not_connected,
+                          "duckdb prepared statement is no longer active");
+      }
+      if (duckdb_clear_bindings(stmt_) == DuckDBError) {
+        return make_error(errc::bind_failed, "duckdb_clear_bindings failed", 0,
+                          sql_);
+      }
+      return duckdb::exec_prepared_once(stmt_, params, sql_);
+    }
+
+    template <typename RowCallback>
+    [[nodiscard]] result<void> query_rows(std::span<const sql_value> params,
+                                          RowCallback&& on_row) {
+      if (!is_usable()) {
+        return make_error(errc::not_connected,
+                          "duckdb prepared statement is no longer active");
+      }
+      if (duckdb_clear_bindings(stmt_) == DuckDBError) {
+        return make_error(errc::bind_failed, "duckdb_clear_bindings failed", 0,
+                          sql_);
+      }
+      return duckdb::query_prepared_rows(stmt_, params, sql_,
+                                         std::forward<RowCallback>(on_row));
+    }
+
+   private:
+    friend class duckdb;
+
+    prepared_statement(std::shared_ptr<detail::duckdb_conn_holder> holder,
+                       std::shared_ptr<bool> alive,
+                       duckdb_prepared_statement stmt,
+                       std::string sql) noexcept
+        : holder_(std::move(holder)),
+          alive_(std::move(alive)),
+          stmt_(stmt),
+          sql_(std::move(sql)) {}
+
+    [[nodiscard]] bool is_usable() const noexcept {
+      return stmt_ != nullptr && holder_ && holder_->conn != nullptr &&
+             alive_ && *alive_;
+    }
+
+    void destroy() noexcept {
+      if (stmt_) {
+        duckdb_destroy_prepare(&stmt_);
+        stmt_ = nullptr;
+      }
+      holder_.reset();
+      alive_.reset();
+    }
+
+    std::shared_ptr<detail::duckdb_conn_holder> holder_{};
+    std::shared_ptr<bool> alive_{};
+    duckdb_prepared_statement stmt_{nullptr};
+    std::string sql_{};
+  };
+
+  template <typename Self = duckdb>
+  [[nodiscard]] static result<db<Self>> open(const options& opts = {}) {
+    return db<Self>::open(opts);
+  }
+
+  template <typename Path, typename Self = duckdb>
+    requires std::convertible_to<Path, std::string_view>
+  [[nodiscard]] static result<db<Self>> open(const Path& path) {
+    options opts;
+    opts.path = std::string(path);
+    return db<Self>::open(opts);
+  }
+
+  template <typename Self = duckdb>
+  [[nodiscard]] static result<db<Self>> open_shared(const db<Self>& other) {
+    Self b;
+    auto r = b.open_shared_from(other.backend());
+    if (!r) {
+      return unexpected<error>(std::move(r).error());
+    }
+    return db<Self>(std::move(b));
+  }
+
   duckdb() = default;
 
   ~duckdb() { close(); }
@@ -760,103 +886,126 @@ class duckdb {
   duckdb& operator=(const duckdb&) = delete;
 
   duckdb(duckdb&& other) noexcept
-      : db_(std::move(other.db_)),
-        conn_(std::exchange(other.conn_, nullptr)),
+      : holder_(std::move(other.holder_)),
+        alive_(std::move(other.alive_)),
         in_tx_(std::exchange(other.in_tx_, false)) {}
 
   duckdb& operator=(duckdb&& other) noexcept {
     if (this != &other) {
       close();
-      db_ = std::move(other.db_);
-      conn_ = std::exchange(other.conn_, nullptr);
+      holder_ = std::move(other.holder_);
+      alive_ = std::move(other.alive_);
       in_tx_ = std::exchange(other.in_tx_, false);
     }
     return *this;
   }
 
-  [[nodiscard]] expected<void, error> open(const connect_options& opts) {
-    if (opts.database.empty()) {
+  [[nodiscard]] result<void> open_backend(const options& opts) {
+    if (opts.path.empty()) {
       return make_error(errc::invalid_argument,
                         "duckdb database path cannot be empty");
     }
     close();
 
-    auto inst_res = detail::duckdb_instance_registry::get().open(opts.database);
+    expected<std::shared_ptr<detail::duckdb_instance>, error> inst_res =
+        unexpected<error>(make_error(errc::connection_failed, "uninitialized"));
+
+    if (!opts.read_only && opts.threads == 0 && opts.memory_limit.empty()) {
+      inst_res = detail::duckdb_instance_registry::get().open(opts.path);
+    }
+    else {
+      duckdb_config cfg = nullptr;
+      if (duckdb_create_config(&cfg) == DuckDBError || !cfg) {
+        return make_error(errc::connection_failed,
+                          "duckdb_create_config failed");
+      }
+      config_guard cfg_guard{cfg};
+      if (opts.read_only &&
+          duckdb_set_config(cfg, "access_mode", "READ_ONLY") == DuckDBError) {
+        return make_error(errc::invalid_argument,
+                          "failed to set duckdb access_mode = READ_ONLY");
+      }
+      if (opts.threads > 0) {
+        char buf[32];
+        auto [ptr, ec] =
+            std::to_chars(buf, buf + sizeof(buf), opts.threads);
+        if (ec != std::errc{}) {
+          return make_error(errc::invalid_argument,
+                            "invalid duckdb threads count");
+        }
+        *ptr = '\0';
+        if (duckdb_set_config(cfg, "threads", buf) == DuckDBError) {
+          return make_error(errc::invalid_argument,
+                            "failed to set duckdb threads option");
+        }
+      }
+      if (!opts.memory_limit.empty() &&
+          duckdb_set_config(cfg, "memory_limit",
+                            opts.memory_limit.c_str()) == DuckDBError) {
+        return make_error(errc::invalid_argument,
+                          "failed to set duckdb memory_limit option");
+      }
+      const char* target =
+          opts.path == ":memory:" ? nullptr : opts.path.c_str();
+      inst_res =
+          detail::duckdb_instance_registry::open_isolated(target, cfg);
+    }
+
     if (!inst_res) {
       return unexpected<error>(std::move(inst_res).error());
     }
 
-    duckdb_connection conn = nullptr;
-    if (duckdb_connect((*inst_res)->handle, &conn) == DuckDBError || !conn) {
-      return make_error(errc::connection_failed,
-                        "duckdb_connect failed to open session");
-    }
-
-    db_ = std::move(*inst_res);
-    conn_ = conn;
-    in_tx_ = false;
-    return {};
-  }
-
-  [[nodiscard]] expected<void, error> open_shared(const duckdb& other) {
-    if (!other.db_ || !other.db_->handle) {
-      return make_error(errc::not_connected,
-                        "source duckdb connection is not open");
-    }
-    close();
-
-    duckdb_connection conn = nullptr;
-    if (duckdb_connect(other.db_->handle, &conn) == DuckDBError || !conn) {
-      return make_error(errc::connection_failed,
-                        "duckdb_connect failed for shared instance");
-    }
-
-    db_ = other.db_;
-    conn_ = conn;
-    in_tx_ = false;
-    return {};
+    return attach_instance(std::move(*inst_res));
   }
 
   void close() noexcept {
-    if (conn_) {
-      duckdb_disconnect(&conn_);
-      conn_ = nullptr;
+    if (alive_) {
+      *alive_ = false;
+      alive_.reset();
     }
-    db_.reset();
+    holder_.reset();
     in_tx_ = false;
   }
 
   [[nodiscard]] bool is_open() const noexcept {
-    return conn_ != nullptr && db_ != nullptr;
+    return holder_ != nullptr && holder_->conn != nullptr &&
+           holder_->db != nullptr;
   }
 
-  [[nodiscard]] expected<void, error> ping() {
-    if (!conn_) {
+  [[nodiscard]] result<void> ping() {
+    if (!is_open()) {
       return make_error(errc::not_connected, "duckdb connection is not open");
     }
     duckdb_result res{};
     result_guard guard{&res};
-    if (duckdb_query(conn_, "SELECT 1", &res) == DuckDBError) {
+    if (duckdb_query(conn_handle(), "SELECT 1", &res) == DuckDBError) {
       return make_result_error(&res, errc::backend_error, "SELECT 1");
     }
     return {};
   }
 
-  [[nodiscard]] expected<void, error> begin() {
+  [[nodiscard]] result<void> begin() {
     return exec_tx("BEGIN TRANSACTION", true);
   }
 
-  [[nodiscard]] expected<void, error> commit() {
-    return exec_tx("COMMIT", false);
+  [[nodiscard]] result<void> commit() { return exec_tx("COMMIT", false); }
+
+  [[nodiscard]] result<void> rollback() { return exec_tx("ROLLBACK", false); }
+
+  [[nodiscard]] result<prepared_statement> prepare(std::string_view sql) {
+    if (!is_open()) {
+      return make_error(errc::not_connected, "duckdb connection is not open");
+    }
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
+    if (!stmt_res) {
+      return unexpected<error>(std::move(stmt_res).error());
+    }
+    return prepared_statement(holder_, alive_, *stmt_res, std::string(sql));
   }
 
-  [[nodiscard]] expected<void, error> rollback() {
-    return exec_tx("ROLLBACK", false);
-  }
-
-  [[nodiscard]] expected<std::uint64_t, error> execute(
+  [[nodiscard]] result<std::uint64_t> execute(
       std::string_view sql, std::span<const sql_value> params) {
-    if (!conn_) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "duckdb connection is not open");
     }
 
@@ -864,38 +1013,27 @@ class duckdb {
       const std::string sql_str(sql);
       duckdb_result res{};
       result_guard guard{&res};
-      if (duckdb_query(conn_, sql_str.c_str(), &res) == DuckDBError) {
+      if (duckdb_query(conn_handle(), sql_str.c_str(), &res) == DuckDBError) {
         return make_result_error(&res, errc::execute_failed, sql);
       }
       return static_cast<std::uint64_t>(duckdb_rows_changed(&res));
     }
 
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
     stmt_guard sguard{*stmt_res};
-
-    auto bind_res = bind_params(*stmt_res, params, sql);
-    if (!bind_res) {
-      return unexpected<error>(std::move(bind_res).error());
-    }
-
-    duckdb_result res{};
-    result_guard rguard{&res};
-    if (duckdb_execute_prepared(*stmt_res, &res) == DuckDBError) {
-      return make_result_error(&res, errc::execute_failed, sql);
-    }
-    return static_cast<std::uint64_t>(duckdb_rows_changed(&res));
+    return exec_prepared_once(*stmt_res, params, sql);
   }
 
-  [[nodiscard]] expected<std::int64_t, error> execute_insert_id(
+  [[nodiscard]] result<std::int64_t> execute_insert_id(
       std::string_view sql, std::span<const sql_value> params) {
-    if (!conn_) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "duckdb connection is not open");
     }
 
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
@@ -934,10 +1072,10 @@ class duckdb {
     }
   }
 
-  [[nodiscard]] expected<std::uint64_t, error> execute_batch(
+  [[nodiscard]] result<std::uint64_t> execute_batch(
       std::string_view sql,
       std::span<const std::vector<sql_value>> batch_params) {
-    if (!conn_) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "duckdb connection is not open");
     }
     if (batch_params.empty()) {
@@ -952,7 +1090,7 @@ class duckdb {
       }
     }
 
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
     if (!stmt_res) {
       if (started_tx) {
         (void)rollback();
@@ -971,23 +1109,14 @@ class duckdb {
                           "duckdb_clear_bindings failed during batch execution",
                           0, std::string(sql));
       }
-      auto bind_res = bind_params(*stmt_res, row_params, sql);
-      if (!bind_res) {
+      auto exec_res = exec_prepared_once(*stmt_res, row_params, sql);
+      if (!exec_res) {
         if (started_tx) {
           (void)rollback();
         }
-        return unexpected<error>(std::move(bind_res).error());
+        return exec_res;
       }
-      duckdb_result res{};
-      result_guard rguard{&res};
-      if (duckdb_execute_prepared(*stmt_res, &res) == DuckDBError) {
-        auto err = make_result_error(&res, errc::execute_failed, sql);
-        if (started_tx) {
-          (void)rollback();
-        }
-        return err;
-      }
-      total_changes += static_cast<std::uint64_t>(duckdb_rows_changed(&res));
+      total_changes += *exec_res;
     }
 
     if (started_tx) {
@@ -1001,58 +1130,41 @@ class duckdb {
   }
 
   template <typename RowCallback>
-  [[nodiscard]] expected<void, error> query_rows(
-      std::string_view sql, std::span<const sql_value> params,
-      RowCallback&& on_row) {
-    if (!conn_) {
+  [[nodiscard]] result<void> query_rows(std::string_view sql,
+                                        std::span<const sql_value> params,
+                                        RowCallback&& on_row) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "duckdb connection is not open");
     }
 
-    auto stmt_res = prepare_stmt(sql);
+    auto stmt_res = prepare_stmt(conn_handle(), sql);
     if (!stmt_res) {
       return unexpected<error>(std::move(stmt_res).error());
     }
     stmt_guard sguard{*stmt_res};
-
-    auto bind_res = bind_params(*stmt_res, params, sql);
-    if (!bind_res) {
-      return bind_res;
-    }
-
-    duckdb_result res{};
-    result_guard rguard{&res};
-    if (duckdb_execute_prepared(*stmt_res, &res) == DuckDBError) {
-      return make_result_error(&res, errc::execute_failed, sql);
-    }
-
-    while (true) {
-      duckdb_data_chunk chunk = duckdb_fetch_chunk(res);
-      if (!chunk) {
-        break;
-      }
-      chunk_guard cguard{chunk};
-      const idx_t row_count = duckdb_data_chunk_get_size(chunk);
-      if (row_count == 0) {
-        continue;
-      }
-      detail::duckdb_row_reader reader(chunk);
-      for (idx_t row = 0; row < row_count; ++row) {
-        reader.set_row(row);
-        auto rr = on_row(reader);
-        if (!rr) {
-          return unexpected<error>(std::move(rr).error());
-        }
-        if constexpr (std::same_as<decltype(rr), expected<bool, error>>) {
-          if (!*rr) {
-            return {};
-          }
-        }
-      }
-    }
-    return {};
+    return query_prepared_rows(*stmt_res, params, sql,
+                               std::forward<RowCallback>(on_row));
   }
 
  private:
+  struct config_guard {
+    duckdb_config cfg{nullptr};
+    ~config_guard() {
+      if (cfg) {
+        duckdb_destroy_config(&cfg);
+      }
+    }
+  };
+
+  struct conn_guard {
+    duckdb_connection conn{nullptr};
+    ~conn_guard() {
+      if (conn) {
+        duckdb_disconnect(&conn);
+      }
+    }
+  };
+
   struct stmt_guard {
     duckdb_prepared_statement stmt{nullptr};
     ~stmt_guard() {
@@ -1080,6 +1192,36 @@ class duckdb {
     }
   };
 
+  [[nodiscard]] duckdb_connection conn_handle() const noexcept {
+    return holder_ ? holder_->conn : nullptr;
+  }
+
+  [[nodiscard]] result<void> attach_instance(
+      std::shared_ptr<detail::duckdb_instance> inst) {
+    duckdb_connection raw_conn = nullptr;
+    if (duckdb_connect(inst->handle, &raw_conn) == DuckDBError || !raw_conn) {
+      return make_error(errc::connection_failed,
+                        "duckdb_connect failed to open session");
+    }
+    conn_guard cguard{raw_conn};
+    auto h = std::make_shared<detail::duckdb_conn_holder>();
+    h->db = std::move(inst);
+    h->conn = std::exchange(cguard.conn, nullptr);
+    holder_ = std::move(h);
+    alive_ = std::make_shared<bool>(true);
+    in_tx_ = false;
+    return {};
+  }
+
+  [[nodiscard]] result<void> open_shared_from(const duckdb& other) {
+    if (!other.is_open()) {
+      return make_error(errc::not_connected,
+                        "source duckdb connection is not open");
+    }
+    close();
+    return attach_instance(other.holder_->db);
+  }
+
   [[nodiscard]] static unexpected<error> make_result_error(
       duckdb_result* res, errc code, std::string_view sql) {
     const char* msg = res ? duckdb_result_error(res) : nullptr;
@@ -1087,14 +1229,13 @@ class duckdb {
                       0, std::string(sql));
   }
 
-  [[nodiscard]] expected<void, error> exec_tx(const char* sql,
-                                              bool next_tx_state) {
-    if (!conn_) {
+  [[nodiscard]] result<void> exec_tx(const char* sql, bool next_tx_state) {
+    if (!is_open()) {
       return make_error(errc::not_connected, "duckdb connection is not open");
     }
     duckdb_result res{};
     result_guard guard{&res};
-    if (duckdb_query(conn_, sql, &res) == DuckDBError) {
+    if (duckdb_query(conn_handle(), sql, &res) == DuckDBError) {
       if (!next_tx_state) {
         in_tx_ = false;
       }
@@ -1104,11 +1245,11 @@ class duckdb {
     return {};
   }
 
-  [[nodiscard]] expected<duckdb_prepared_statement, error> prepare_stmt(
-      std::string_view sql) const {
+  [[nodiscard]] static result<duckdb_prepared_statement> prepare_stmt(
+      duckdb_connection conn, std::string_view sql) {
     const std::string sql_str(sql);
     duckdb_prepared_statement stmt = nullptr;
-    if (duckdb_prepare(conn_, sql_str.c_str(), &stmt) == DuckDBError || !stmt) {
+    if (duckdb_prepare(conn, sql_str.c_str(), &stmt) == DuckDBError || !stmt) {
       const char* msg = stmt ? duckdb_prepare_error(stmt) : nullptr;
       auto err = make_error(
           errc::prepare_failed,
@@ -1122,9 +1263,66 @@ class duckdb {
     return stmt;
   }
 
-  [[nodiscard]] expected<void, error> bind_params(
+  [[nodiscard]] static result<std::uint64_t> exec_prepared_once(
       duckdb_prepared_statement stmt, std::span<const sql_value> params,
-      std::string_view sql) const {
+      std::string_view sql) {
+    auto bind_res = bind_params(stmt, params, sql);
+    if (!bind_res) {
+      return unexpected<error>(std::move(bind_res).error());
+    }
+    duckdb_result res{};
+    result_guard rguard{&res};
+    if (duckdb_execute_prepared(stmt, &res) == DuckDBError) {
+      return make_result_error(&res, errc::execute_failed, sql);
+    }
+    return static_cast<std::uint64_t>(duckdb_rows_changed(&res));
+  }
+
+  template <typename RowCallback>
+  [[nodiscard]] static result<void> query_prepared_rows(
+      duckdb_prepared_statement stmt, std::span<const sql_value> params,
+      std::string_view sql, RowCallback&& on_row) {
+    auto bind_res = bind_params(stmt, params, sql);
+    if (!bind_res) {
+      return bind_res;
+    }
+
+    duckdb_result res{};
+    result_guard rguard{&res};
+    if (duckdb_execute_prepared(stmt, &res) == DuckDBError) {
+      return make_result_error(&res, errc::execute_failed, sql);
+    }
+
+    while (true) {
+      duckdb_data_chunk chunk = duckdb_fetch_chunk(res);
+      if (!chunk) {
+        break;
+      }
+      chunk_guard cguard{chunk};
+      const idx_t row_count = duckdb_data_chunk_get_size(chunk);
+      if (row_count == 0) {
+        continue;
+      }
+      detail::duckdb_row_reader reader(chunk);
+      for (idx_t row = 0; row < row_count; ++row) {
+        reader.set_row(row);
+        auto rr = on_row(reader);
+        if (!rr) {
+          return unexpected<error>(std::move(rr).error());
+        }
+        if constexpr (std::same_as<decltype(rr), result<bool>>) {
+          if (!*rr) {
+            return {};
+          }
+        }
+      }
+    }
+    return {};
+  }
+
+  [[nodiscard]] static result<void> bind_params(
+      duckdb_prepared_statement stmt, std::span<const sql_value> params,
+      std::string_view sql) {
     const idx_t expected_count = duckdb_nparams(stmt);
     if (static_cast<std::size_t>(expected_count) != params.size()) {
       return make_error(errc::bind_failed,
@@ -1177,8 +1375,8 @@ class duckdb {
     return {};
   }
 
-  std::shared_ptr<detail::duckdb_instance> db_{};
-  duckdb_connection conn_{nullptr};
+  std::shared_ptr<detail::duckdb_conn_holder> holder_{};
+  std::shared_ptr<bool> alive_{};
   bool in_tx_{false};
 };
 
