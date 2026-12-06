@@ -1,5 +1,9 @@
 #pragma once
 
+#define ORMCXX_VERSION_MAJOR 0
+#define ORMCXX_VERSION_MINOR 1
+#define ORMCXX_VERSION_PATCH 0
+
 #include "ormcxx/db.hpp"
 #include "ormcxx/dialect.hpp"
 #include "ormcxx/error.hpp"
