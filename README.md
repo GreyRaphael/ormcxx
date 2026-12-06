@@ -196,6 +196,19 @@ auto res = db.transaction([&](auto& tx) -> ormcxx::result<void> {
 });
 ```
 
+## 按使用场景快速选型
+
+不确定先看哪个教程或示例时，可直接按当前需求对号入座：
+
+| 你的使用场景 | 建议先看能力 | 对应教程 | 对应可运行示例 / 参考 |
+|---|---|---|---|
+| **单线程工具、CLI 脚本、快速原型** | `sqlite::open()` + `result<T>` + `insert` / `find` / `from` | [快速开始与项目集成](./docs/getting-started.md) | [`examples/basic_usage.cpp`](./examples/basic_usage.cpp) |
+| **复杂实体建模（主键/约束/私有字段/日期/金额）** | `refl::meta_config<T>`、`ORMCXX_TABLE`、`<chrono>`、`decimal`、`blob`、联合主键 | [模型定义与类型映射](./docs/schema-and-types.md) | [`examples/schema_and_types.cpp`](./examples/schema_and_types.cpp) |
+| **多条件检索、连表聚合、大结果集低内存扫描、高频预编译** | `col<&T::field>`、`join`、`group_by`、`.each()`、`prepare()` | [CRUD、链式 DSL 与 `prepare()`](./docs/query-and-crud.md) | [`examples/query_dsl_and_prepared.cpp`](./examples/query_dsl_and_prepared.cpp) |
+| **多步原子事务、仓储分层解耦、多线程并发服务** | `tx<Backend>`、`ormcxx::executor`、WAL + `connection_pool<Backend>` | [事务、连接池与后端配置](./docs/transactions-and-backends.md) | [`examples/transactions_and_pool.cpp`](./examples/transactions_and_pool.cpp) |
+| **本地 OLAP 统计分析、时序事件聚合** | `duckdb::open` / `open_shared`、批量入库、向量化聚合 + `.each()` | [事务、连接池与后端配置](./docs/transactions-and-backends.md) | [`examples/duckdb_analytics.cpp`](./examples/duckdb_analytics.cpp) |
+| **连接线上 MySQL / PostgreSQL 生产库** | `mysql::options` / `postgresql::options` + `connection_pool` | [事务、连接池与后端配置](./docs/transactions-and-backends.md) | [`tests/test_mysql.cpp`](./tests/test_mysql.cpp) / [`tests/test_postgresql.cpp`](./tests/test_postgresql.cpp) |
+
 ## 文档目录（`docs/`）
 
 - [快速开始与项目集成](./docs/getting-started.md) — 驱动安装、CMake / `FetchContent` / 纯头文件接入、`result<T>` 错误处理

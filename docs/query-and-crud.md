@@ -2,7 +2,7 @@
 
 本文涵盖日常实体增删改查、主键三件套、编译期类型安全的链式 DSL、流式 `.each()` 与可复用的 `prepare()`。
 
-> 完整可运行代码见 [examples/query_dsl_and_prepared.cpp](../examples/query_dsl_and_prepared.cpp)。
+> **适用场景**：日常业务开发的主力参考——涵盖主键直接查改删（`find`/`patch`/`erase`）、复杂多条件筛选、连表分组聚合、低内存流式 `.each()` 扫描以及热点 SQL 的强类型预编译复用 `prepare()`。完整可运行代码见 [examples/query_dsl_and_prepared.cpp](../examples/query_dsl_and_prepared.cpp)。
 
 ---
 

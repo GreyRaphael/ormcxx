@@ -2,7 +2,7 @@
 
 `ormcxx` 基于 [`refl`](https://github.com/GreyRaphael/refl) 编译期反射实现零运行时注册表、零 SIOF、天然线程安全的 ORM 映射。你可以按代码风格自由选择**零配置聚合体**、**纯 C++ `refl::meta_config<T>`** 或 **可选简洁宏 `ormcxx/macros.hpp`**。
 
-> 完整可运行代码见 [examples/schema_and_types.cpp](../examples/schema_and_types.cpp)。
+> **适用场景**：适合实体表不再只是简单 `int`/`std::string` 聚合体时查阅——例如需要指定主键/自增/唯一约束、映射私有成员变量、使用 C++20 `<chrono>` 日期时间、`decimal<P,S>`、`blob`、联合主键，或用 `ORMCXX_TABLE` 精简样板代码。完整可运行代码见 [examples/schema_and_types.cpp](../examples/schema_and_types.cpp)。
 
 ---
 

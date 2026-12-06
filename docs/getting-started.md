@@ -152,7 +152,11 @@ cmake --build build-asan
 ctest --test-dir build-asan --output-on-failure
 ```
 
-相关深入文档：
-- [模型定义与类型映射](./schema-and-types.md)
-- [CRUD、链式 DSL 与 prepare](./query-and-crud.md)
-- [事务、连接池与各后端配置](./transactions-and-backends.md)
+## 6. 按场景选择下一步
+
+| 你的目标场景 | 推荐教程 | 配套可运行示例 |
+|---|---|---|
+| 需要约束、别名、跳过字段、私有类或 `<chrono>` / `decimal` / 联合主键 | [模型定义与类型映射](./schema-and-types.md) | [examples/schema_and_types.cpp](../examples/schema_and_types.cpp) |
+| 需要连表聚合、流式 `.each()` 大表遍历或可复用 `prepare()` | [CRUD、链式 DSL 与 `prepare()`](./query-and-crud.md) | [examples/query_dsl_and_prepared.cpp](../examples/query_dsl_and_prepared.cpp) |
+| 需要多步事务回滚、`ormcxx::executor` 分层或 WAL 多线程连接池 | [事务、连接池与后端配置](./transactions-and-backends.md) | [examples/transactions_and_pool.cpp](../examples/transactions_and_pool.cpp) |
+| 需要接入 DuckDB 本地分析或配置 MySQL / PostgreSQL 生产参数 | [事务、连接池与后端配置](./transactions-and-backends.md) | [examples/duckdb_analytics.cpp](../examples/duckdb_analytics.cpp) |

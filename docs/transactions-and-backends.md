@@ -2,6 +2,17 @@
 
 > 完整事务与连接池示例见 [examples/transactions_and_pool.cpp](../examples/transactions_and_pool.cpp)，DuckDB 分析示例见 [examples/duckdb_analytics.cpp](../examples/duckdb_analytics.cpp)。
 
+## 0. 适用场景与选型速查
+
+如果你只是编写**单线程 CLI 工具、一次性数据脚本或简单原型**，直接使用 [快速开始](./getting-started.md) 中的 `sqlite::open()` 即可，不需要引入 `executor` 分层或连接池；当你遇到以下场景时，再按需采用本文对应的特性：
+
+| 特性 | 何时应该采用 | 为什么需要 / 不用的情况 |
+|---|---|---|
+| **显式事务 `tx<Backend>`** | 同一业务包含 **2 条及以上关联写操作**（如扣款 + 写流水），或批量写入需要合并提交提升吞吐 | 失败自动回滚，杜绝半截脏数据；单条独立 SQL 无需显式开事务 |
+| **统一执行器 `ormcxx::executor`** | 仓储 / Service 函数需要同时被**事务外直接调用**和**外层大事务内组合复用** | `db<Backend>` 与 `tx<Backend>` 共享接口，无需写两遍重复函数；简单程序可跳过 |
+| **连接池 `connection_pool<Backend>`** | 存在 **2 个及以上线程并发读写**（HTTP/RPC 服务、Worker 池），或希望复用 TCP 长连接 | 避免多线程竞态单个连接及频繁重连开销；单线程程序不要额外开池 |
+| **后端专属 `Backend::options`** | 需开启 SQLite WAL / 只读模式、限制 DuckDB 线程数与内存、或连 MySQL/PG 生产库 | 各自只暴露当前后端真正支持的选项，彻底告别无关参数 |
+
 ---
 
 ## 1. 显式事务句柄 `tx<Backend>` 与 `executor`
