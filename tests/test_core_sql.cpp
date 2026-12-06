@@ -4,13 +4,16 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
+#include "ormcxx/macros.hpp"
 #include "ormcxx/ormcxx.hpp"
 
 namespace test_entities {
@@ -86,7 +89,66 @@ class PrivateRecord {
   std::string title_{};
 };
 
+struct MacroAccount {
+  std::int64_t id{};
+  std::string name;
+  std::optional<std::string> email;
+  int unique{};
+  std::string code;
+  std::string cached;
+};
+
+struct MacroDefaultName {
+  std::int64_t id{};
+  std::string label;
+};
+
+class MacroPrivate {
+ public:
+  MacroPrivate() = default;
+  MacroPrivate(int id, std::string title)
+      : id_(id), title_(std::move(title)) {}
+
+  [[nodiscard]] int id() const noexcept { return id_; }
+  [[nodiscard]] const std::string& title() const noexcept { return title_; }
+
+ private:
+  int id_{};
+  std::string title_{};
+
+  ORMCXX_INTRUSIVE_TABLE(MacroPrivate, "macro_private",
+                         ORMCXX_FIELD(id_, primary_key, auto_increment),
+                         ORMCXX_FIELD(title_, not_null, varchar<80>));
+};
+
+class MacroPrivateDefault {
+ public:
+  MacroPrivateDefault() = default;
+  explicit MacroPrivateDefault(int id) : id_(id) {}
+
+  [[nodiscard]] int id() const noexcept { return id_; }
+
+ private:
+  int id_{};
+
+  ORMCXX_INTRUSIVE_TABLE(MacroPrivateDefault, "",
+                         ORMCXX_FIELD(id_, primary_key));
+};
+
 }  // namespace test_entities
+
+ORMCXX_TABLE(test_entities::MacroAccount, "macro_accounts",
+             ORMCXX_FIELD(id, primary_key, auto_increment),
+             ORMCXX_FIELD(name, alias<"acct_name">, not_null, unique,
+                          varchar<64>),
+             ORMCXX_FIELD(email, varchar<128>),
+             ORMCXX_FIELD(unique, not_null, default_val<"1">),
+             ORMCXX_FIELD(code),
+             ORMCXX_FIELD(cached, skip));
+
+ORMCXX_TABLE(test_entities::MacroDefaultName, "",
+             ORMCXX_FIELD(id, primary_key),
+             ORMCXX_FIELD(label));
 
 template <>
 struct refl::meta_config<test_entities::OnlyAuto> {
@@ -525,5 +587,126 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
     CHECK(rem->sql == "DELETE FROM `users` WHERE (`id` = ?)");
     REQUIRE(rem->params.size() == 1);
     CHECK(std::get<std::int64_t>(rem->params[0]) == 9);
+  }
+}
+
+TEST_CASE("optional macros: schema and expected error propagation") {
+  using test_entities::MacroAccount;
+  using test_entities::MacroDefaultName;
+  using test_entities::MacroPrivate;
+  using test_entities::MacroPrivateDefault;
+
+  SUBCASE("non-intrusive and intrusive table metadata") {
+    using acct_meta = ormcxx::entity_meta<MacroAccount>;
+    static_assert(acct_meta::table_name() == "macro_accounts");
+    static_assert(acct_meta::column_count == 5);
+    static_assert(acct_meta::column_names[1] == "acct_name");
+    static_assert(acct_meta::column_names[3] == "unique");
+    static_assert(acct_meta::column_names[4] == "code");
+    static_assert(acct_meta::column_meta<0>::is_primary_key);
+    static_assert(acct_meta::column_meta<0>::is_auto_increment);
+    static_assert(acct_meta::column_meta<1>::is_unique);
+    static_assert(acct_meta::column_meta<1>::varchar_length == 64);
+    static_assert(acct_meta::column_meta<2>::varchar_length == 128);
+    static_assert(acct_meta::column_meta<3>::is_not_null);
+    static_assert(acct_meta::column_meta<3>::default_value == "1");
+
+    using def_meta = ormcxx::entity_meta<MacroDefaultName>;
+    static_assert(def_meta::table_name() == "MacroDefaultName");
+    static_assert(def_meta::column_count == 2);
+
+    using priv_meta = ormcxx::entity_meta<MacroPrivate>;
+    static_assert(priv_meta::table_name() == "macro_private");
+    static_assert(priv_meta::column_count == 2);
+    static_assert(priv_meta::column_meta<0>::is_auto_increment);
+    static_assert(priv_meta::column_meta<1>::varchar_length == 80);
+
+    using priv_def_meta = ormcxx::entity_meta<MacroPrivateDefault>;
+    static_assert(priv_def_meta::table_name() == "MacroPrivateDefault");
+    static_assert(priv_def_meta::column_count == 1);
+
+    const std::string ddl =
+        ormcxx::build_create_table_sql<MacroAccount>(
+            ormcxx::dialect_kind::postgresql);
+    CHECK(ddl ==
+          "CREATE TABLE IF NOT EXISTS \"macro_accounts\" ("
+          "\"id\" BIGSERIAL NOT NULL, "
+          "\"acct_name\" VARCHAR(64) NOT NULL UNIQUE, "
+          "\"email\" VARCHAR(128), "
+          "\"unique\" INTEGER NOT NULL DEFAULT 1, "
+          "\"code\" TEXT, "
+          "PRIMARY KEY (\"id\")"
+          ")");
+
+    const std::string priv_ddl =
+        ormcxx::build_create_table_sql<MacroPrivate>(
+            ormcxx::dialect_kind::sqlite);
+    CHECK(priv_ddl ==
+          "CREATE TABLE IF NOT EXISTS \"macro_private\" ("
+          "\"id_\" INTEGER PRIMARY KEY AUTOINCREMENT, "
+          "\"title_\" VARCHAR(80) NOT NULL"
+          ")");
+  }
+
+  SUBCASE("ORMCXX_TRY and ORMCXX_TRY_ASSIGN propagation") {
+    auto make_ok = [](int v) -> ormcxx::expected<int, ormcxx::error> {
+      return v * 2;
+    };
+    auto make_void = [](bool ok) -> ormcxx::expected<void, ormcxx::error> {
+      if (!ok) {
+        return ormcxx::make_error(ormcxx::errc::invalid_argument, "bad arg");
+      }
+      return {};
+    };
+    auto make_ptr = [](int v)
+        -> ormcxx::expected<std::unique_ptr<int>, ormcxx::error> {
+      return std::make_unique<int>(v);
+    };
+    auto make_pair = [](bool ok)
+        -> ormcxx::expected<std::tuple<int, int>, ormcxx::error> {
+      if (!ok) {
+        return ormcxx::make_error(ormcxx::errc::prepare_failed, "pair failed");
+      }
+      return std::tuple<int, int>{3, 4};
+    };
+
+    auto run_ok = [&]() -> ormcxx::expected<int, ormcxx::error> {
+      ORMCXX_TRY(make_void(true));
+      bool hit_else = false;
+      if (false)
+        ORMCXX_TRY(make_void(false));
+      else
+        hit_else = true;
+      CHECK(hit_else);
+
+      ORMCXX_TRY_ASSIGN(auto doubled, make_ok(21));
+      int existing = 0;
+      ORMCXX_TRY_ASSIGN(existing, make_ok(5));
+      ORMCXX_TRY_ASSIGN(auto ptr, make_ptr(7));
+      ORMCXX_TRY_ASSIGN(auto pair_val, make_pair(true));
+      return doubled + existing + *ptr + std::get<0>(pair_val);
+    };
+
+    auto ok_res = run_ok();
+    REQUIRE(ok_res.has_value());
+    CHECK(*ok_res == 42 + 10 + 7 + 3);
+
+    auto run_err_try = [&]() -> ormcxx::expected<int, ormcxx::error> {
+      ORMCXX_TRY(make_void(false));
+      return 123;
+    };
+    auto err1 = run_err_try();
+    REQUIRE(!err1.has_value());
+    CHECK(err1.error().code == ormcxx::errc::invalid_argument);
+    CHECK(err1.error().message == "bad arg");
+
+    auto run_err_assign = [&]() -> ormcxx::expected<int, ormcxx::error> {
+      ORMCXX_TRY_ASSIGN(auto pair_val, make_pair(false));
+      return std::get<0>(pair_val);
+    };
+    auto err2 = run_err_assign();
+    REQUIRE(!err2.has_value());
+    CHECK(err2.error().code == ormcxx::errc::prepare_failed);
+    CHECK(err2.error().message == "pair failed");
   }
 }

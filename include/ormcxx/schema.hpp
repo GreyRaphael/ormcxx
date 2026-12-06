@@ -13,6 +13,8 @@
 
 namespace ormcxx {
 
+inline namespace attrs {
+
 struct primary_key_t : refl::attr_tag {};
 inline constexpr primary_key_t primary_key{};
 
@@ -42,6 +44,11 @@ struct default_val_t : refl::attr_tag {
 
 template <refl::fixed_string Value>
 inline constexpr default_val_t<Value> default_val{};
+
+using ::refl::alias;
+using ::refl::skip;
+
+}  // namespace attrs
 
 template <typename T>
 struct is_varchar_attr : std::false_type {};

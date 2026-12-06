@@ -14,6 +14,7 @@
 #include <tuple>
 #include <vector>
 
+#include "ormcxx/macros.hpp"
 #include "ormcxx/pool.hpp"
 #include "ormcxx/sqlite.hpp"
 
@@ -90,7 +91,39 @@ class Note {
   std::string body_{};
 };
 
+struct MacroNote {
+  std::int64_t id{};
+  std::string title;
+  std::optional<std::string> tag;
+};
+
+class MacroSecret {
+ public:
+  MacroSecret() = default;
+  MacroSecret(std::int64_t id, std::int64_t note_id, std::string payload)
+      : id_(id), note_id_(note_id), payload_(std::move(payload)) {}
+
+  [[nodiscard]] std::int64_t id() const noexcept { return id_; }
+  [[nodiscard]] std::int64_t note_id() const noexcept { return note_id_; }
+  [[nodiscard]] const std::string& payload() const noexcept { return payload_; }
+
+ private:
+  std::int64_t id_{};
+  std::int64_t note_id_{};
+  std::string payload_{};
+
+  ORMCXX_INTRUSIVE_TABLE(MacroSecret, "macro_secrets",
+                         ORMCXX_FIELD(id_, primary_key, auto_increment),
+                         ORMCXX_FIELD(note_id_, not_null),
+                         ORMCXX_FIELD(payload_, not_null, varchar<120>));
+};
+
 }  // namespace sqlite_entities
+
+ORMCXX_TABLE(sqlite_entities::MacroNote, "macro_notes",
+             ORMCXX_FIELD(id, primary_key, auto_increment),
+             ORMCXX_FIELD(title, not_null, unique, varchar<64>),
+             ORMCXX_FIELD(tag));
 
 template <>
 struct refl::meta_config<sqlite_entities::User> {
@@ -609,4 +642,44 @@ TEST_CASE("connection_pool concurrency and lifetime safety") {
   std::filesystem::remove(tmp_path);
   std::filesystem::remove(tmp_path.string() + "-wal");
   std::filesystem::remove(tmp_path.string() + "-shm");
+}
+
+TEST_CASE("sqlite end-to-end with optional macros") {
+  using ormcxx::col;
+  using sqlite_entities::MacroNote;
+  using sqlite_entities::MacroSecret;
+
+  ormcxx::db<ormcxx::sqlite> db;
+  REQUIRE(db.open(":memory:").has_value());
+  REQUIRE(db.create_table<MacroNote>().has_value());
+  REQUIRE(db.create_table<MacroSecret>().has_value());
+
+  auto tx_ok = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
+    ORMCXX_TRY_ASSIGN(auto note_id,
+                      db.insert_id(MacroNote{0, "alpha", "work"}));
+    ORMCXX_TRY(db.insert(MacroSecret{0, note_id, "secret-payload"}));
+    return {};
+  });
+  REQUIRE(tx_ok.has_value());
+
+  // Duplicate unique title triggers ORMCXX_TRY early return and rolls back.
+  auto tx_fail = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
+    ORMCXX_TRY(db.insert(MacroNote{0, "beta", std::nullopt}));
+    ORMCXX_TRY(db.insert(MacroNote{0, "alpha", std::nullopt}));
+    return {};
+  });
+  REQUIRE(!tx_fail.has_value());
+  CHECK(tx_fail.error().code == ormcxx::errc::execute_failed);
+
+  auto notes = db.from<MacroNote>().order_by(col<&MacroNote::id>().asc()).all();
+  REQUIRE(notes.has_value());
+  REQUIRE(notes->size() == 1);
+  CHECK(notes->front().title == "alpha");
+  CHECK(notes->front().tag == std::optional<std::string>{"work"});
+
+  auto secrets = db.from<MacroSecret>().all();
+  REQUIRE(secrets.has_value());
+  REQUIRE(secrets->size() == 1);
+  CHECK(secrets->front().note_id() == notes->front().id);
+  CHECK(secrets->front().payload() == "secret-payload");
 }

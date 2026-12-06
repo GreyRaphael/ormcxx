@@ -123,6 +123,36 @@ int main() {
 | `enum` / `enum class` | 底层整型 | 底层整型 | 底层整型 |
 | `std::optional<T>` | 允许 `NULL` | 允许 `NULL` | 允许 `NULL` |
 
+## 可选宏语法糖（`ormcxx/macros.hpp`）
+
+默认头文件保持**零宏反射**与零宏污染；需要更紧凑的元数据声明或事务错误传播写法时，可按需 `#include "ormcxx/macros.hpp"`：
+
+| 宏 | 用途 |
+|---|---|
+| `ORMCXX_TABLE(Type, TableName, ...)` | 全局作用域非侵入式声明表元数据（`TableName` 传 `""` 时自动使用类型短名） |
+| `ORMCXX_INTRUSIVE_TABLE(Type, TableName, ...)` | 在含 `private` 成员的 `class` 内侵入式声明表元数据 |
+| `ORMCXX_FIELD(Member, ...)` | 在上述两个表宏内声明字段与约束（自动引入 `ormcxx::attrs` 与 `refl::alias` / `refl::skip`，支持 0~15 个属性） |
+| `ORMCXX_TRY(Expr)` | `expected<T, error>` 错误提前返回传播 |
+| `ORMCXX_TRY_ASSIGN(VarDecl, Expr)` | 解包 `expected<T, error>` 并赋值或绑定变量，失败则提前返回 |
+
+```cpp
+#include "ormcxx/macros.hpp"
+#include "ormcxx/sqlite.hpp"
+
+ORMCXX_TABLE(User, "users",
+  ORMCXX_FIELD(id, primary_key, auto_increment),
+  ORMCXX_FIELD(name, not_null, unique, varchar<64>),
+  ORMCXX_FIELD(email, varchar<128>),
+  ORMCXX_FIELD(age, not_null)
+);
+
+auto tx = db.transaction([&]() -> ormcxx::expected<void, ormcxx::error> {
+  ORMCXX_TRY_ASSIGN(auto uid, db.insert_id(User{0, "alice", "a@b.com", 28}));
+  ORMCXX_TRY(db.execute("UPDATE users SET age = age + 1 WHERE id = ?", uid));
+  return {};
+});
+```
+
 ## 构建与测试
 
 使用系统安装的开发库（如 Debian/Ubuntu 下的 `libsqlite3-dev`、`libmysqlclient-dev`、`libpq-dev`）：
