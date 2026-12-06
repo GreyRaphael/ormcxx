@@ -1,0 +1,529 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+#include "ormcxx/ormcxx.hpp"
+
+namespace test_entities {
+
+enum class Role : std::uint8_t { Guest = 0, Member = 1, Admin = 2 };
+
+struct PlainLog {
+  std::int64_t id{};
+  std::string message;
+  int ___order{};
+};
+
+struct OnlyAuto {
+  std::int64_t id{};
+};
+
+struct User {
+  std::int64_t id{};
+  std::string username;
+  std::optional<std::string> email;
+  Role role{Role::Member};
+  ormcxx::decimal<12, 2> balance{"0.00"};
+  std::array<char, 8> code{};
+  ormcxx::blob avatar{};
+  ormcxx::timestamp created_at{};
+  std::string transient_cache;
+};
+
+struct Order {
+  std::int64_t id{};
+  std::int64_t user_id{};
+  std::int64_t amount{};
+  std::optional<std::string> note;
+};
+
+struct CompositeItem {
+  int tenant_id{};
+  std::string item_key;
+  int qty{};
+};
+
+struct PkOnly {
+  int a{};
+  int b{};
+};
+
+class PrivateRecord {
+ public:
+  PrivateRecord() = default;
+  PrivateRecord(int id, std::string title)
+      : id_(id), title_(std::move(title)) {}
+
+  [[nodiscard]] int id() const noexcept { return id_; }
+  [[nodiscard]] const std::string& title() const noexcept { return title_; }
+
+ private:
+  friend struct refl::reflect_access;
+
+  static constexpr std::string_view refl_name() noexcept {
+    return "private_records";
+  }
+
+  static constexpr auto refl_fields() noexcept {
+    return std::tuple{
+        refl::field<&PrivateRecord::id_>(ormcxx::primary_key,
+                                         ormcxx::auto_increment),
+        refl::field<&PrivateRecord::title_>(ormcxx::not_null,
+                                            ormcxx::varchar<100>),
+    };
+  }
+
+  int id_{};
+  std::string title_{};
+};
+
+}  // namespace test_entities
+
+template <>
+struct refl::meta_config<test_entities::OnlyAuto> {
+  static constexpr std::string_view name = "only_auto";
+  static constexpr auto fields = std::tuple{
+      refl::field<&test_entities::OnlyAuto::id>(ormcxx::primary_key,
+                                                ormcxx::auto_increment),
+  };
+};
+
+template <>
+struct refl::meta_config<test_entities::User> {
+  static constexpr std::string_view name = "users";
+  static constexpr auto fields = std::tuple{
+      refl::field<&test_entities::User::id>(ormcxx::primary_key,
+                                            ormcxx::auto_increment),
+      refl::field<&test_entities::User::username>(
+          refl::alias<"user_name">, ormcxx::not_null, ormcxx::unique,
+          ormcxx::varchar<64>),
+      refl::field<&test_entities::User::email>(ormcxx::varchar<128>),
+      refl::field<&test_entities::User::role>(ormcxx::not_null,
+                                              ormcxx::default_val<"1">),
+      refl::field<&test_entities::User::balance>(
+          ormcxx::not_null, ormcxx::default_val<"0.00">),
+      refl::field<&test_entities::User::code>(),
+      refl::field<&test_entities::User::avatar>(),
+      refl::field<&test_entities::User::created_at>(),
+      refl::field<&test_entities::User::transient_cache>(refl::skip),
+  };
+};
+
+template <>
+struct refl::meta_config<test_entities::Order> {
+  static constexpr std::string_view name = "orders";
+  static constexpr auto fields = std::tuple{
+      refl::field<&test_entities::Order::id>(ormcxx::primary_key,
+                                             ormcxx::auto_increment),
+      refl::field<&test_entities::Order::user_id>(ormcxx::not_null),
+      refl::field<&test_entities::Order::amount>(ormcxx::not_null),
+      refl::field<&test_entities::Order::note>(),
+  };
+};
+
+template <>
+struct refl::meta_config<test_entities::CompositeItem> {
+  static constexpr std::string_view name = "composite_items";
+  static constexpr auto fields = std::tuple{
+      refl::field<&test_entities::CompositeItem::tenant_id>(
+          ormcxx::primary_key),
+      refl::field<&test_entities::CompositeItem::item_key>(
+          ormcxx::primary_key),
+      refl::field<&test_entities::CompositeItem::qty>(ormcxx::not_null),
+  };
+};
+
+template <>
+struct refl::meta_config<test_entities::PkOnly> {
+  static constexpr std::string_view name = "pk_only";
+  static constexpr auto fields = std::tuple{
+      refl::field<&test_entities::PkOnly::a>(ormcxx::primary_key),
+      refl::field<&test_entities::PkOnly::b>(ormcxx::primary_key),
+  };
+};
+
+// Compile-time invariants
+static_assert(
+    refl::expected_void_like<ormcxx::expected<void, ormcxx::error>>);
+static_assert(ormcxx::entity_meta<test_entities::PlainLog>::table_name() ==
+              "PlainLog");
+static_assert(ormcxx::entity_meta<test_entities::PlainLog>::column_count == 3);
+static_assert(
+    ormcxx::entity_meta<test_entities::PlainLog>::column_names[2] == "order");
+static_assert(!ormcxx::entity_meta<test_entities::PlainLog>::has_primary_key);
+
+static_assert(ormcxx::entity_meta<test_entities::User>::table_name() ==
+              "users");
+static_assert(ormcxx::entity_meta<test_entities::User>::column_count == 8);
+static_assert(ormcxx::entity_meta<test_entities::User>::column_names[1] ==
+              "user_name");
+static_assert(ormcxx::entity_meta<test_entities::User>::has_auto_increment);
+static_assert(
+    ormcxx::entity_meta<test_entities::User>::auto_increment_index == 0);
+static_assert(
+    ormcxx::entity_meta<test_entities::User>::insert_column_count == 7);
+static_assert(
+    ormcxx::entity_meta<test_entities::User>::non_pk_column_count == 7);
+static_assert(
+    ormcxx::col<&test_entities::User::username>().table == "users");
+static_assert(
+    ormcxx::col<&test_entities::User::username>().name == "user_name");
+
+static_assert(
+    ormcxx::entity_meta<test_entities::CompositeItem>::primary_key_count == 2);
+static_assert(
+    !ormcxx::entity_meta<test_entities::CompositeItem>::has_auto_increment);
+static_assert(
+    ormcxx::entity_meta<test_entities::PrivateRecord>::table_name() ==
+    "private_records");
+static_assert(
+    ormcxx::entity_meta<test_entities::PrivateRecord>::column_count == 2);
+
+TEST_CASE("expected and error behavior") {
+  ormcxx::expected<int, ormcxx::error> ok_val{42};
+  auto doubled = ok_val.transform([](int v) { return v * 2; });
+  REQUIRE(doubled.has_value());
+  CHECK(*doubled == 84);
+
+  auto err_val = ormcxx::expected<void, ormcxx::error>(
+      ormcxx::make_error(ormcxx::errc::execute_failed, "boom", 19, "SELECT 1"));
+  REQUIRE(!err_val.has_value());
+  CHECK(err_val.error().code == ormcxx::errc::execute_failed);
+  CHECK(err_val.error().native_code == 19);
+  CHECK(err_val.error().describe() ==
+        "[execute_failed] (code=19): boom [sql: SELECT 1]");
+
+  auto recovered =
+      err_val.or_else([](const ormcxx::error&) {
+        return ormcxx::expected<void, ormcxx::error>{};
+      });
+  CHECK(recovered.has_value());
+
+  // Short-circuit test via refl::for_each_field
+  test_entities::PlainLog log{1, "hi", 2};
+  int visited = 0;
+  auto visit_res = refl::for_each_field(
+      log, [&](const auto&, auto info) -> ormcxx::expected<void, ormcxx::error> {
+        ++visited;
+        if (decltype(info)::index == 1) {
+          return ormcxx::make_error(ormcxx::errc::bind_failed, "stop");
+        }
+        return {};
+      });
+  REQUIRE(!visit_res.has_value());
+  CHECK(visited == 2);
+  CHECK(visit_res.error().code == ormcxx::errc::bind_failed);
+}
+
+TEST_CASE("sql_types and to_sql_value conversions") {
+  ormcxx::date d1{"2026-12-06"};
+  ormcxx::date d2{std::string("2026-12-07")};
+  CHECK(d1 < d2);
+  CHECK(d1.view() == "2026-12-06");
+
+  ormcxx::decimal<10, 2> dec{"123.45"};
+  CHECK(dec == ormcxx::decimal<10, 2>(std::string_view("123.45")));
+
+  // Full array without null terminator must not read out of bounds
+  std::array<char, 4> full_arr{'A', 'B', 'C', 'D'};
+  auto v_full = ormcxx::to_sql_value(full_arr);
+  REQUIRE(std::holds_alternative<std::string>(v_full));
+  CHECK(std::get<std::string>(v_full) == "ABCD");
+
+  std::array<char, 8> partial_arr{'X', 'Y', '\0', 'Z', 'Z', 'Z', 'Z', 'Z'};
+  auto v_partial = ormcxx::to_sql_value(partial_arr);
+  CHECK(std::get<std::string>(v_partial) == "XY");
+
+  std::optional<int> empty_opt;
+  CHECK(std::holds_alternative<std::monostate>(
+      ormcxx::to_sql_value(empty_opt)));
+  CHECK(std::holds_alternative<std::monostate>(
+      ormcxx::to_sql_value(nullptr)));
+  CHECK(std::holds_alternative<std::monostate>(
+      ormcxx::to_sql_value(static_cast<const char*>(nullptr))));
+
+  std::vector<char> char_blob{'a', '\0', 'b'};
+  auto v_blob = ormcxx::to_sql_value(char_blob);
+  REQUIRE(std::holds_alternative<ormcxx::blob>(v_blob));
+  CHECK(std::get<ormcxx::blob>(v_blob).size() == 3);
+  CHECK(std::get<ormcxx::blob>(v_blob)[1] == std::byte{'\0'});
+
+  std::array<std::byte, 2> raw_bytes{std::byte{0x01}, std::byte{0xFF}};
+  auto v_span = ormcxx::to_sql_value(std::span<const std::byte>(raw_bytes));
+  CHECK(std::get<ormcxx::blob>(v_span).size() == 2);
+
+  CHECK(std::get<std::uint64_t>(
+            ormcxx::to_sql_value(test_entities::Role::Admin)) == 2u);
+}
+
+TEST_CASE("dialect quoting, type mapping, and pg placeholder rewriting") {
+  CHECK(ormcxx::quote_ident(ormcxx::dialect_kind::sqlite, "a\"b") ==
+        "\"a\"\"b\"");
+  CHECK(ormcxx::quote_ident(ormcxx::dialect_kind::mysql, "a`b") == "`a``b`");
+  CHECK(ormcxx::quote_ident(ormcxx::dialect_kind::postgresql, "user") ==
+        "\"user\"");
+
+  CHECK(ormcxx::sql_type_name<bool>(ormcxx::dialect_kind::sqlite) == "INTEGER");
+  CHECK(ormcxx::sql_type_name<bool>(ormcxx::dialect_kind::mysql) == "BOOLEAN");
+  CHECK(ormcxx::sql_type_name<bool>(ormcxx::dialect_kind::postgresql) ==
+        "BOOLEAN");
+
+  CHECK(ormcxx::sql_type_name<std::string>(ormcxx::dialect_kind::mysql, 0,
+                                           true) == "VARCHAR(255)");
+  CHECK(ormcxx::sql_type_name<std::string>(ormcxx::dialect_kind::mysql, 64,
+                                           true) == "VARCHAR(64)");
+  CHECK(ormcxx::sql_type_name<ormcxx::blob>(ormcxx::dialect_kind::postgresql) ==
+        "BYTEA");
+  CHECK(ormcxx::sql_type_name<ormcxx::decimal<12, 2>>(
+            ormcxx::dialect_kind::postgresql) == "NUMERIC(12,2)");
+  CHECK(ormcxx::sql_type_name<std::int64_t>(
+            ormcxx::dialect_kind::postgresql, 0, true, true) == "BIGSERIAL");
+
+  const std::string rewritten = ormcxx::rewrite_pg_placeholders(
+      "SELECT 'a?b', 'it''s ?', E'esc\\'?here', \"col?\", $$?$$, "
+      "$tag$?$tag$ -- ?\n/* ? */ FROM t WHERE a = ? AND b = ?");
+  CHECK(rewritten ==
+        "SELECT 'a?b', 'it''s ?', E'esc\\'?here', \"col?\", $$?$$, "
+        "$tag$?$tag$ -- ?\n/* ? */ FROM t WHERE a = $1 AND b = $2");
+}
+
+TEST_CASE("DDL and CRUD SQL generation across dialects") {
+  using test_entities::CompositeItem;
+  using test_entities::OnlyAuto;
+  using test_entities::PkOnly;
+  using test_entities::User;
+
+  const auto sqlite_ddl =
+      ormcxx::build_create_table_sql<User>(ormcxx::dialect_kind::sqlite);
+  CHECK(sqlite_ddl ==
+        "CREATE TABLE IF NOT EXISTS \"users\" ("
+        "\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "\"user_name\" VARCHAR(64) NOT NULL UNIQUE, "
+        "\"email\" VARCHAR(128), "
+        "\"role\" INTEGER NOT NULL DEFAULT 1, "
+        "\"balance\" DECIMAL(12,2) NOT NULL DEFAULT 0.00, "
+        "\"code\" VARCHAR(8), "
+        "\"avatar\" BLOB, "
+        "\"created_at\" TEXT)");
+
+  const auto mysql_ddl =
+      ormcxx::build_create_table_sql<User>(ormcxx::dialect_kind::mysql);
+  CHECK(mysql_ddl ==
+        "CREATE TABLE IF NOT EXISTS `users` ("
+        "`id` BIGINT NOT NULL AUTO_INCREMENT, "
+        "`user_name` VARCHAR(64) NOT NULL UNIQUE, "
+        "`email` VARCHAR(128), "
+        "`role` TINYINT UNSIGNED NOT NULL DEFAULT 1, "
+        "`balance` DECIMAL(12,2) NOT NULL DEFAULT 0.00, "
+        "`code` VARCHAR(8), "
+        "`avatar` BLOB, "
+        "`created_at` TIMESTAMP, "
+        "PRIMARY KEY (`id`)) DEFAULT CHARSET=utf8mb4");
+
+  const auto pg_ddl =
+      ormcxx::build_create_table_sql<User>(ormcxx::dialect_kind::postgresql);
+  CHECK(pg_ddl ==
+        "CREATE TABLE IF NOT EXISTS \"users\" ("
+        "\"id\" BIGSERIAL NOT NULL, "
+        "\"user_name\" VARCHAR(64) NOT NULL UNIQUE, "
+        "\"email\" VARCHAR(128), "
+        "\"role\" SMALLINT NOT NULL DEFAULT 1, "
+        "\"balance\" NUMERIC(12,2) NOT NULL DEFAULT 0.00, "
+        "\"code\" VARCHAR(8), "
+        "\"avatar\" BYTEA, "
+        "\"created_at\" TIMESTAMP, "
+        "PRIMARY KEY (\"id\"))");
+
+  const auto comp_ddl = ormcxx::build_create_table_sql<CompositeItem>(
+      ormcxx::dialect_kind::mysql);
+  CHECK(comp_ddl ==
+        "CREATE TABLE IF NOT EXISTS `composite_items` ("
+        "`tenant_id` INT NOT NULL, "
+        "`item_key` VARCHAR(255) NOT NULL, "
+        "`qty` INT NOT NULL, "
+        "PRIMARY KEY (`tenant_id`, `item_key`)) DEFAULT CHARSET=utf8mb4");
+
+  CHECK(ormcxx::build_drop_table_sql<User>(ormcxx::dialect_kind::sqlite) ==
+        "DROP TABLE IF EXISTS \"users\"");
+
+  // Insert SQL
+  CHECK(ormcxx::build_insert_sql<OnlyAuto>(ormcxx::dialect_kind::sqlite) ==
+        "INSERT INTO \"only_auto\" DEFAULT VALUES");
+  CHECK(ormcxx::build_insert_sql<OnlyAuto>(ormcxx::dialect_kind::mysql) ==
+        "INSERT INTO `only_auto` () VALUES ()");
+  CHECK(ormcxx::build_insert_sql<OnlyAuto>(ormcxx::dialect_kind::postgresql,
+                                           true) ==
+        "INSERT INTO \"only_auto\" DEFAULT VALUES RETURNING \"id\"");
+
+  CHECK(ormcxx::build_insert_sql<CompositeItem>(
+            ormcxx::dialect_kind::postgresql) ==
+        "INSERT INTO \"composite_items\" (\"tenant_id\", \"item_key\", \"qty\") "
+        "VALUES ($1, $2, $3)");
+
+  // Upsert SQL
+  CHECK(ormcxx::build_upsert_sql<CompositeItem>(ormcxx::dialect_kind::sqlite) ==
+        "INSERT INTO \"composite_items\" (\"tenant_id\", \"item_key\", \"qty\") "
+        "VALUES (?, ?, ?) ON CONFLICT (\"tenant_id\", \"item_key\") DO UPDATE "
+        "SET \"qty\" = EXCLUDED.\"qty\"");
+  CHECK(ormcxx::build_upsert_sql<CompositeItem>(ormcxx::dialect_kind::mysql) ==
+        "INSERT INTO `composite_items` (`tenant_id`, `item_key`, `qty`) "
+        "VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE `qty` = ?");
+  CHECK(ormcxx::build_upsert_sql<PkOnly>(ormcxx::dialect_kind::postgresql) ==
+        "INSERT INTO \"pk_only\" (\"a\", \"b\") VALUES ($1, $2) "
+        "ON CONFLICT (\"a\", \"b\") DO NOTHING");
+  CHECK(ormcxx::build_upsert_sql<PkOnly>(ormcxx::dialect_kind::mysql) ==
+        "INSERT INTO `pk_only` (`a`, `b`) VALUES (?, ?) "
+        "ON DUPLICATE KEY UPDATE `a` = `a`");
+
+  // Update SQL (full + partial)
+  CHECK(ormcxx::build_update_sql<CompositeItem>(
+            ormcxx::dialect_kind::postgresql) ==
+        "UPDATE \"composite_items\" SET \"qty\" = $1 "
+        "WHERE \"tenant_id\" = $2 AND \"item_key\" = $3");
+  CHECK((ormcxx::build_update_sql<User, &User::username, &User::email>(
+            ormcxx::dialect_kind::mysql)) ==
+        "UPDATE `users` SET `user_name` = ?, `email` = ? WHERE `id` = ?");
+
+  // Remove by PK
+  CHECK(ormcxx::build_remove_by_pk_sql<CompositeItem>(
+            ormcxx::dialect_kind::postgresql) ==
+        "DELETE FROM \"composite_items\" WHERE \"tenant_id\" = $1 AND "
+        "\"item_key\" = $2");
+}
+
+TEST_CASE("fluent DSL parameterized SQL generation") {
+  using ormcxx::col;
+  using test_entities::Order;
+  using test_entities::User;
+
+  SUBCASE("from + where + in + between + like + order + limit/offset") {
+    std::vector<int> ids{1, 2, 3};
+    auto built =
+        ormcxx::from<User>()
+            .where(col<&User::id>().in(ids) &&
+                   col<&User::username>().like("al%") &&
+                   col<&User::id>().between(1, 100) &&
+                   col<&User::email>().is_not_null())
+            .order_by(col<&User::id>().desc(), col<&User::username>())
+            .limit(20)
+            .offset(5)
+            .to_sql(ormcxx::dialect_kind::postgresql);
+    REQUIRE(built.has_value());
+    CHECK(built->sql ==
+          "SELECT \"users\".\"id\", \"users\".\"user_name\", \"users\".\"email\", "
+          "\"users\".\"role\", \"users\".\"balance\", \"users\".\"code\", "
+          "\"users\".\"avatar\", \"users\".\"created_at\" "
+          "FROM \"users\" "
+          "WHERE ((((\"users\".\"id\" IN ($1, $2, $3)) AND "
+          "(\"users\".\"user_name\" LIKE $4)) AND "
+          "(\"users\".\"id\" BETWEEN $5 AND $6)) AND "
+          "(\"users\".\"email\" IS NOT NULL)) "
+          "ORDER BY \"users\".\"id\" DESC, \"users\".\"user_name\" ASC "
+          "LIMIT 20 OFFSET 5");
+    REQUIRE(built->params.size() == 6);
+    CHECK(std::get<std::int64_t>(built->params[0]) == 1);
+    CHECK(std::get<std::string>(built->params[3]) == "al%");
+    CHECK(std::get<std::int64_t>(built->params[4]) == 1);
+    CHECK(std::get<std::int64_t>(built->params[5]) == 100);
+  }
+
+  SUBCASE("empty IN / NOT IN ranges are safe") {
+    std::vector<int> empty_ids;
+    auto q_in = ormcxx::from<User>()
+                    .where(col<&User::id>().in(empty_ids))
+                    .to_sql(ormcxx::dialect_kind::sqlite);
+    REQUIRE(q_in.has_value());
+    CHECK(q_in->sql.find("WHERE (1 = 0)") != std::string::npos);
+
+    auto q_not_in = ormcxx::from<User>()
+                        .where(col<&User::id>().not_in(empty_ids))
+                        .to_sql(ormcxx::dialect_kind::sqlite);
+    REQUIRE(q_not_in.has_value());
+    CHECK(q_not_in->sql.find("WHERE (1 = 1)") != std::string::npos);
+  }
+
+  SUBCASE("select + multi join + group_by + having + aggregates") {
+    auto built =
+        ormcxx::select(col<&User::username>(), ormcxx::count(),
+                       ormcxx::sum(col<&Order::amount>()))
+            .from<User>()
+            .inner_join<Order>(col<&User::id>() == col<&Order::user_id>())
+            .left_join<test_entities::CompositeItem>(
+                col<&User::id>() == col<&test_entities::CompositeItem::tenant_id>())
+            .where(!(col<&Order::amount>() < 0))
+            .group_by(col<&User::username>())
+            .having(ormcxx::sum(col<&Order::amount>()) >= 500)
+            .to_sql(ormcxx::dialect_kind::mysql);
+    REQUIRE(built.has_value());
+    CHECK(built->sql ==
+          "SELECT `users`.`user_name`, COUNT(*), SUM(`orders`.`amount`) "
+          "FROM `users` "
+          "INNER JOIN `orders` ON (`users`.`id` = `orders`.`user_id`) "
+          "LEFT JOIN `composite_items` ON (`users`.`id` = `composite_items`.`tenant_id`) "
+          "WHERE (NOT (`orders`.`amount` < ?)) "
+          "GROUP BY `users`.`user_name` "
+          "HAVING (SUM(`orders`.`amount`) >= ?)");
+    REQUIRE(built->params.size() == 2);
+    CHECK(std::get<std::int64_t>(built->params[0]) == 0);
+    CHECK(std::get<std::int64_t>(built->params[1]) == 500);
+  }
+
+  SUBCASE("deferred param binding and arg count validation") {
+    auto q = ormcxx::from<User>().where(
+        col<&User::id>() > 10 && col<&User::username>().param());
+
+    auto ok_sql = q.to_sql(ormcxx::dialect_kind::postgresql, "alice");
+    REQUIRE(ok_sql.has_value());
+    CHECK(ok_sql->sql.find("WHERE ((\"users\".\"id\" > $1) AND "
+                           "(\"users\".\"user_name\" = $2))") !=
+          std::string::npos);
+    REQUIRE(ok_sql->params.size() == 2);
+    CHECK(std::get<std::int64_t>(ok_sql->params[0]) == 10);
+    CHECK(std::get<std::string>(ok_sql->params[1]) == "alice");
+
+    auto too_few = q.to_sql(ormcxx::dialect_kind::sqlite);
+    CHECK(!too_few.has_value());
+    CHECK(too_few.error().code == ormcxx::errc::invalid_argument);
+
+    auto too_many = q.to_sql(ormcxx::dialect_kind::sqlite, "alice", 99);
+    CHECK(!too_many.has_value());
+    CHECK(too_many.error().code == ormcxx::errc::invalid_argument);
+  }
+
+  SUBCASE("update_query and remove_query") {
+    auto upd = ormcxx::update<User>()
+                   .set(col<&User::username>(), "bob")
+                   .set_null(col<&User::email>())
+                   .where(col<&User::id>() == 7)
+                   .to_sql(ormcxx::dialect_kind::postgresql);
+    REQUIRE(upd.has_value());
+    CHECK(upd->sql ==
+          "UPDATE \"users\" SET \"user_name\" = $1, \"email\" = NULL "
+          "WHERE (\"id\" = $2)");
+    REQUIRE(upd->params.size() == 2);
+    CHECK(std::get<std::string>(upd->params[0]) == "bob");
+    CHECK(std::get<std::int64_t>(upd->params[1]) == 7);
+
+    auto empty_upd = ormcxx::update<User>().to_sql_all(
+        ormcxx::dialect_kind::sqlite);
+    CHECK(!empty_upd.has_value());
+    CHECK(empty_upd.error().code == ormcxx::errc::invalid_sql);
+
+    auto rem = ormcxx::remove<User>()
+                   .where(col<&User::id>() == 9)
+                   .to_sql(ormcxx::dialect_kind::mysql);
+    REQUIRE(rem.has_value());
+    CHECK(rem->sql == "DELETE FROM `users` WHERE (`id` = ?)");
+    REQUIRE(rem->params.size() == 1);
+    CHECK(std::get<std::int64_t>(rem->params[0]) == 9);
+  }
+}

@@ -1,0 +1,315 @@
+#pragma once
+
+#include <array>
+#include <charconv>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <type_traits>
+
+#include "ormcxx/types.hpp"
+
+namespace ormcxx {
+
+enum class dialect_kind { sqlite, mysql, postgresql };
+
+[[nodiscard]] inline std::string quote_ident(dialect_kind d,
+                                             std::string_view name) {
+  const char q = (d == dialect_kind::mysql) ? '`' : '"';
+  std::string out;
+  out.reserve(name.size() + 2);
+  out.push_back(q);
+  for (char c : name) {
+    if (c == q) {
+      out.push_back(q);
+    }
+    out.push_back(c);
+  }
+  out.push_back(q);
+  return out;
+}
+
+[[nodiscard]] inline std::string quote_qualified_ident(dialect_kind d,
+                                                       std::string_view table,
+                                                       std::string_view col) {
+  if (table.empty()) {
+    return quote_ident(d, col);
+  }
+  std::string out;
+  out.reserve(table.size() + col.size() + 5);
+  out.append(quote_ident(d, table));
+  out.push_back('.');
+  out.append(quote_ident(d, col));
+  return out;
+}
+
+inline void append_uint(std::string& out, std::size_t val) {
+  char buf[32];
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+  if (ec == std::errc{}) {
+    out.append(buf, ptr);
+  }
+}
+
+inline void append_placeholder(std::string& out, dialect_kind d,
+                               std::size_t one_based_index) {
+  if (d == dialect_kind::postgresql) {
+    out.push_back('$');
+    append_uint(out, one_based_index);
+  }
+  else {
+    out.push_back('?');
+  }
+}
+
+namespace detail {
+
+[[nodiscard]] constexpr bool is_ident_char(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+[[nodiscard]] inline std::size_t match_dollar_quote_tag(std::string_view sql,
+                                                        std::size_t pos) noexcept {
+  if (pos >= sql.size() || sql[pos] != '$') {
+    return 0;
+  }
+  std::size_t j = pos + 1;
+  while (j < sql.size() && sql[j] != '$') {
+    if (!is_ident_char(sql[j])) {
+      return 0;
+    }
+    ++j;
+  }
+  if (j < sql.size() && sql[j] == '$') {
+    return j - pos + 1;
+  }
+  return 0;
+}
+
+template <typename IntT>
+[[nodiscard]] inline std::string integral_sql_type(dialect_kind d,
+                                                   bool is_auto_inc) {
+  if (d == dialect_kind::sqlite) {
+    return "INTEGER";
+  }
+  if constexpr (std::same_as<IntT, char> || std::same_as<IntT, signed char> ||
+                std::same_as<IntT, std::int8_t>) {
+    if (d == dialect_kind::mysql) {
+      return "TINYINT";
+    }
+    return is_auto_inc ? "SERIAL" : "SMALLINT";
+  }
+  else if constexpr (std::same_as<IntT, unsigned char> ||
+                     std::same_as<IntT, std::uint8_t>) {
+    if (d == dialect_kind::mysql) {
+      return "TINYINT UNSIGNED";
+    }
+    return is_auto_inc ? "SERIAL" : "SMALLINT";
+  }
+  else if constexpr (sizeof(IntT) == 2) {
+    if (d == dialect_kind::mysql) {
+      return std::is_unsigned_v<IntT> ? "SMALLINT UNSIGNED" : "SMALLINT";
+    }
+    if (is_auto_inc) {
+      return "SERIAL";
+    }
+    return std::is_unsigned_v<IntT> ? "INTEGER" : "SMALLINT";
+  }
+  else if constexpr (sizeof(IntT) == 4) {
+    if (d == dialect_kind::mysql) {
+      return std::is_unsigned_v<IntT> ? "INT UNSIGNED" : "INT";
+    }
+    if constexpr (std::is_unsigned_v<IntT>) {
+      return is_auto_inc ? "BIGSERIAL" : "BIGINT";
+    }
+    else {
+      return is_auto_inc ? "SERIAL" : "INTEGER";
+    }
+  }
+  else {
+    if (d == dialect_kind::mysql) {
+      return std::is_unsigned_v<IntT> ? "BIGINT UNSIGNED" : "BIGINT";
+    }
+    return is_auto_inc ? "BIGSERIAL" : "BIGINT";
+  }
+}
+
+}  // namespace detail
+
+// Rewrites unquoted `?` placeholders into PostgreSQL `$1, $2, ...`
+// while preserving string literals, quoted identifiers, and SQL comments.
+[[nodiscard]] inline std::string rewrite_pg_placeholders(std::string_view sql) {
+  std::string out;
+  out.reserve(sql.size() + 16);
+  std::size_t idx = 0;
+
+  for (std::size_t i = 0; i < sql.size(); ++i) {
+    const char c = sql[i];
+    if (c == '?') {
+      append_placeholder(out, dialect_kind::postgresql, ++idx);
+      continue;
+    }
+
+    if (c == '\'' || c == '"') {
+      const bool is_pg_escape_str =
+          (c == '\'') && i > 0 && (sql[i - 1] == 'E' || sql[i - 1] == 'e') &&
+          (i < 2 || !detail::is_ident_char(sql[i - 2]));
+      const std::size_t start = i;
+      ++i;
+      while (i < sql.size()) {
+        if (is_pg_escape_str && sql[i] == '\\' && i + 1 < sql.size()) {
+          i += 2;
+          continue;
+        }
+        if (sql[i] == c) {
+          if (i + 1 < sql.size() && sql[i + 1] == c) {
+            i += 2;
+            continue;
+          }
+          break;
+        }
+        ++i;
+      }
+      const std::size_t end = (i < sql.size()) ? i + 1 : sql.size();
+      out.append(sql.substr(start, end - start));
+      continue;
+    }
+
+    if (c == '$') {
+      const std::size_t tag_len = detail::match_dollar_quote_tag(sql, i);
+      if (tag_len > 0) {
+        const std::string_view tag = sql.substr(i, tag_len);
+        const std::size_t close_pos = sql.find(tag, i + tag_len);
+        if (close_pos == std::string_view::npos) {
+          out.append(sql.substr(i));
+          break;
+        }
+        const std::size_t end = close_pos + tag_len;
+        out.append(sql.substr(i, end - i));
+        i = end - 1;
+        continue;
+      }
+    }
+
+    if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+      const std::size_t start = i;
+      i += 2;
+      while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') {
+        ++i;
+      }
+      out.append(sql.substr(start, i - start));
+      if (i < sql.size()) {
+        out.push_back(sql[i]);
+      }
+      continue;
+    }
+
+    if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      const std::size_t start = i;
+      i += 2;
+      while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) {
+        ++i;
+      }
+      const std::size_t end =
+          (i + 1 < sql.size()) ? (i + 2) : sql.size();
+      out.append(sql.substr(start, end - start));
+      i = end - 1;
+      continue;
+    }
+
+    out.push_back(c);
+  }
+
+  return out;
+}
+
+template <typename FieldT>
+[[nodiscard]] inline std::string sql_type_name(dialect_kind d,
+                                               std::size_t varchar_len = 0,
+                                               bool is_key_or_unique = false,
+                                               bool is_auto_inc = false) {
+  using U = unwrap_optional_t<FieldT>;
+
+  if (varchar_len > 0) {
+    std::string s = "VARCHAR(";
+    append_uint(s, varchar_len);
+    s.push_back(')');
+    return s;
+  }
+
+  if constexpr (std::same_as<U, bool>) {
+    if (d == dialect_kind::sqlite) {
+      return "INTEGER";
+    }
+    return "BOOLEAN";
+  }
+  else if constexpr (std::is_enum_v<U>) {
+    return detail::integral_sql_type<std::underlying_type_t<U>>(d, is_auto_inc);
+  }
+  else if constexpr (orm_integral<U>) {
+    return detail::integral_sql_type<U>(d, is_auto_inc);
+  }
+  else if constexpr (std::same_as<U, float>) {
+    if (d == dialect_kind::mysql) {
+      return "FLOAT";
+    }
+    return "REAL";
+  }
+  else if constexpr (std::same_as<U, double>) {
+    if (d == dialect_kind::sqlite) {
+      return "REAL";
+    }
+    if (d == dialect_kind::mysql) {
+      return "DOUBLE";
+    }
+    return "DOUBLE PRECISION";
+  }
+  else if constexpr (std::same_as<U, std::string>) {
+    if (d == dialect_kind::mysql && is_key_or_unique) {
+      return "VARCHAR(255)";
+    }
+    return "TEXT";
+  }
+  else if constexpr (is_char_array_v<U>) {
+    std::string s = "VARCHAR(";
+    append_uint(s, std::tuple_size_v<U>);
+    s.push_back(')');
+    return s;
+  }
+  else if constexpr (is_blob_v<U>) {
+    return (d == dialect_kind::postgresql) ? "BYTEA" : "BLOB";
+  }
+  else if constexpr (std::same_as<U, date>) {
+    return (d == dialect_kind::sqlite) ? "TEXT" : "DATE";
+  }
+  else if constexpr (std::same_as<U, time>) {
+    return (d == dialect_kind::sqlite) ? "TEXT" : "TIME";
+  }
+  else if constexpr (std::same_as<U, datetime>) {
+    if (d == dialect_kind::sqlite) {
+      return "TEXT";
+    }
+    return (d == dialect_kind::mysql) ? "DATETIME" : "TIMESTAMP";
+  }
+  else if constexpr (std::same_as<U, timestamp>) {
+    return (d == dialect_kind::sqlite) ? "TEXT" : "TIMESTAMP";
+  }
+  else if constexpr (is_decimal_v<U>) {
+    std::string s =
+        (d == dialect_kind::postgresql) ? "NUMERIC(" : "DECIMAL(";
+    append_uint(s, static_cast<std::size_t>(U::precision));
+    s.push_back(',');
+    append_uint(s, static_cast<std::size_t>(U::scale));
+    s.push_back(')');
+    return s;
+  }
+  else {
+    static_assert(sizeof(U) == 0, "unsupported SQL column type");
+    return {};
+  }
+}
+
+}  // namespace ormcxx
