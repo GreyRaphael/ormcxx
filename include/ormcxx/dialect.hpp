@@ -310,13 +310,13 @@ template <typename FieldT>
   else if constexpr (is_blob_v<U>) {
     return (d == dialect_kind::postgresql) ? "BYTEA" : "BLOB";
   }
-  else if constexpr (std::same_as<U, date>) {
+  else if constexpr (std::same_as<U, date> || is_chrono_date_v<U>) {
     return (d == dialect_kind::sqlite) ? "TEXT" : "DATE";
   }
   else if constexpr (std::same_as<U, time>) {
     return (d == dialect_kind::sqlite) ? "TEXT" : "TIME";
   }
-  else if constexpr (std::same_as<U, datetime>) {
+  else if constexpr (std::same_as<U, datetime> || is_chrono_timestamp_v<U>) {
     if (d == dialect_kind::sqlite) {
       return "TEXT";
     }

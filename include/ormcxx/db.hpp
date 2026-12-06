@@ -170,6 +170,46 @@ template <row_reader Reader, typename FieldT>
     out = std::move(*v);
     return {};
   }
+  else if constexpr (std::same_as<U, std::chrono::year_month_day>) {
+    auto v = reader.get_string(col);
+    if (!v) {
+      return unexpected<error>(std::move(v).error());
+    }
+    auto parsed = parse_iso_date(*v);
+    if (!parsed) {
+      return make_error(errc::type_conversion_failed,
+                        "invalid ISO date string for year_month_day");
+    }
+    out = *parsed;
+    return {};
+  }
+  else if constexpr (std::same_as<U, std::chrono::sys_days>) {
+    auto v = reader.get_string(col);
+    if (!v) {
+      return unexpected<error>(std::move(v).error());
+    }
+    auto parsed = parse_iso_date(*v);
+    if (!parsed) {
+      return make_error(errc::type_conversion_failed,
+                        "invalid ISO date string for sys_days");
+    }
+    out = std::chrono::sys_days{*parsed};
+    return {};
+  }
+  else if constexpr (is_chrono_timestamp_v<U>) {
+    auto v = reader.get_string(col);
+    if (!v) {
+      return unexpected<error>(std::move(v).error());
+    }
+    using dur_t = typename U::duration;
+    auto parsed = parse_iso_timestamp<dur_t>(*v);
+    if (!parsed) {
+      return make_error(errc::type_conversion_failed,
+                        "invalid ISO timestamp string for chrono::sys_time");
+    }
+    out = *parsed;
+    return {};
+  }
   else if constexpr (is_db_text_v<U>) {
     auto v = reader.get_string(col);
     if (!v) {
@@ -365,6 +405,57 @@ template <entity_type T>
   return params;
 }
 
+template <entity_type T, typename ArgsTuple, std::size_t... Is>
+consteval bool pk_args_match_impl(std::index_sequence<Is...>) noexcept {
+  using meta_t = entity_meta<T>;
+  return (arg_matches_slot<
+              typename meta_t::template column_meta<
+                  meta_t::primary_key_indices[Is]>::value_type,
+              std::tuple_element_t<Is, ArgsTuple>>() &&
+          ...);
+}
+
+template <entity_type T, typename... PkArgs>
+consteval bool pk_args_match() noexcept {
+  using meta_t = entity_meta<T>;
+  if constexpr (!meta_t::has_primary_key ||
+                sizeof...(PkArgs) != meta_t::primary_key_count) {
+    return false;
+  }
+  else {
+    return pk_args_match_impl<T, std::tuple<PkArgs...>>(
+        std::make_index_sequence<sizeof...(PkArgs)>{});
+  }
+}
+
+template <typename Callback, typename RowT>
+[[nodiscard]] inline result<bool> invoke_each_row(Callback& cb, RowT& row) {
+  using ret_t = std::invoke_result_t<Callback&, RowT&&>;
+  if constexpr (std::is_void_v<ret_t>) {
+    std::invoke(cb, std::move(row));
+    return true;
+  }
+  else if constexpr (std::same_as<std::remove_cvref_t<ret_t>, bool>) {
+    return std::invoke(cb, std::move(row));
+  }
+  else if constexpr (std::same_as<std::remove_cvref_t<ret_t>, result<void>>) {
+    auto r = std::invoke(cb, std::move(row));
+    if (!r) {
+      return unexpected<error>(std::move(r).error());
+    }
+    return true;
+  }
+  else if constexpr (std::same_as<std::remove_cvref_t<ret_t>, result<bool>>) {
+    return std::invoke(cb, std::move(row));
+  }
+  else {
+    static_assert(
+        sizeof(Callback) == 0,
+        "each callback must return void, bool, result<void>, or result<bool>");
+    return false;
+  }
+}
+
 }  // namespace detail
 
 template <typename T>
@@ -424,7 +515,38 @@ class db {
 
     [[nodiscard]] bool active() const noexcept { return active_; }
 
-   private:
+    template <query_row_type RowT, typename Callback, sql_bind_value... Args>
+  [[nodiscard]] result<void> query_each(std::string_view sql, Callback&& cb,
+                                        const Args&... args) {
+    std::vector<sql_value> params;
+    params.reserve(sizeof...(Args));
+    (params.push_back(to_sql_value(args)), ...);
+    if constexpr (uses_dollar_placeholders(dialect_v) && sizeof...(Args) > 0) {
+      const auto rewritten = rewrite_pg_placeholders(sql);
+      return query_each_built<RowT>(rewritten, params,
+                                    std::forward<Callback>(cb));
+    }
+    else {
+      return query_each_built<RowT>(sql, params, std::forward<Callback>(cb));
+    }
+  }
+
+  template <query_row_type RowT, typename Callback>
+  [[nodiscard]] result<void> query_each_built(std::string_view sql,
+                                              std::span<const sql_value> params,
+                                              Callback&& cb) {
+    return backend_.query_rows(
+        sql, params, [&](const auto& reader) -> result<bool> {
+          RowT row{};
+          auto dr = detail::decode_row(reader, row);
+          if (!dr) {
+            return unexpected<error>(std::move(dr).error());
+          }
+          return detail::invoke_each_row(cb, row);
+        });
+  }
+
+ private:
     friend class db;
     scoped_transaction(db* owner, bool active) noexcept
         : owner_(owner), active_(active) {}
@@ -618,9 +740,76 @@ class db {
     return remove_query<T, db*>(this);
   }
 
+  template <entity_type T, sql_bind_value... PkArgs>
+  [[nodiscard]] result<std::optional<T>> find(const PkArgs&... pks) {
+    static_assert(entity_meta<T>::has_primary_key,
+                  "find<T>(pk...) requires at least one primary_key");
+    static_assert(detail::pk_args_match<T, PkArgs...>(),
+                  "find<T>(pk...) arguments do not match primary_key columns");
+    const auto sql = build_find_by_pk_sql<T>(dialect_v);
+    std::vector<sql_value> params;
+    params.reserve(sizeof...(PkArgs));
+    (params.push_back(to_sql_value(pks)), ...);
+    auto rows = query_built<T>(sql, params);
+    if (!rows) {
+      return unexpected<error>(std::move(rows).error());
+    }
+    if (rows->empty()) {
+      return std::optional<T>{std::nullopt};
+    }
+    return std::optional<T>{std::move(rows->front())};
+  }
+
+  template <entity_type T, sql_bind_value... PkArgs>
+  [[nodiscard]] result<std::uint64_t> erase(const PkArgs&... pks) {
+    static_assert(entity_meta<T>::has_primary_key,
+                  "erase<T>(pk...) requires at least one primary_key");
+    static_assert(detail::pk_args_match<T, PkArgs...>(),
+                  "erase<T>(pk...) arguments do not match primary_key columns");
+    const auto sql = build_remove_by_pk_sql<T>(dialect_v);
+    std::vector<sql_value> params;
+    params.reserve(sizeof...(PkArgs));
+    (params.push_back(to_sql_value(pks)), ...);
+    return backend_.execute(sql, params);
+  }
+
+  template <entity_type T, sql_bind_value... PkArgs, auto... Members>
+    requires(sizeof...(Members) > 0)
+  [[nodiscard]] result<std::uint64_t> patch(const std::tuple<PkArgs...>& pks,
+                                            field_assign<Members>... assigns) {
+    using entity_t = std::remove_cvref_t<T>;
+    static_assert(entity_meta<entity_t>::has_primary_key,
+                  "patch<T>(...) requires at least one primary_key");
+    static_assert(
+        detail::pk_args_match<entity_t, PkArgs...>(),
+        "patch<T>(...) primary key tuple does not match primary_key columns");
+    static_assert(
+        (std::same_as<typename field_assign<Members>::owner_type, entity_t> &&
+         ...),
+        "patch<T>(...) assignment targets a field from another entity");
+
+    const auto sql = build_update_sql<entity_t, Members...>(dialect_v);
+    std::vector<sql_value> params;
+    params.reserve(sizeof...(Members) + sizeof...(PkArgs));
+    (params.push_back(std::move(assigns.value)), ...);
+    std::apply(
+        [&](const auto&... pk_elems) {
+          (params.push_back(to_sql_value(pk_elems)), ...);
+        },
+        pks);
+    return backend_.execute(sql, params);
+  }
+
+  template <entity_type T, sql_bind_value PkArg, auto... Members>
+    requires(sizeof...(Members) > 0 && entity_meta<T>::primary_key_count == 1)
+  [[nodiscard]] result<std::uint64_t> patch(const PkArg& pk,
+                                            field_assign<Members>... assigns) {
+    return patch<T>(std::forward_as_tuple(pk), std::move(assigns)...);
+  }
+
   template <entity_type T>
-  [[nodiscard]] select_query<T, db*, T> from() {
-    return select_query<T, db*, T>(this);
+  [[nodiscard]] select_query<T, table_list<T>, table_list<T>, db*, T> from() {
+    return select_query<T, table_list<T>, table_list<T>, db*, T>(this);
   }
 
   template <select_projection... Projs>
@@ -628,7 +817,8 @@ class db {
   [[nodiscard]] auto select(Projs... projs) {
     using row_t =
         std::tuple<typename std::remove_cvref_t<Projs>::value_type...>;
-    select_starter<db*, row_t> starter{this, {}};
+    using proj_tables = detail::merge_proj_tables_t<Projs...>;
+    select_starter<db*, row_t, proj_tables> starter{this, {}};
     starter.projections_.reserve(sizeof...(Projs));
     (starter.projections_.push_back(detail::projection_to_expr(projs)), ...);
     return starter;
@@ -752,6 +942,37 @@ class db {
       return unexpected<error>(std::move(res).error());
     }
     return rows;
+  }
+
+  template <query_row_type RowT, typename Callback, sql_bind_value... Args>
+  [[nodiscard]] result<void> query_each(std::string_view sql, Callback&& cb,
+                                        const Args&... args) {
+    std::vector<sql_value> params;
+    params.reserve(sizeof...(Args));
+    (params.push_back(to_sql_value(args)), ...);
+    if constexpr (uses_dollar_placeholders(dialect_v) && sizeof...(Args) > 0) {
+      const auto rewritten = rewrite_pg_placeholders(sql);
+      return query_each_built<RowT>(rewritten, params,
+                                    std::forward<Callback>(cb));
+    }
+    else {
+      return query_each_built<RowT>(sql, params, std::forward<Callback>(cb));
+    }
+  }
+
+  template <query_row_type RowT, typename Callback>
+  [[nodiscard]] result<void> query_each_built(std::string_view sql,
+                                              std::span<const sql_value> params,
+                                              Callback&& cb) {
+    return backend_.query_rows(
+        sql, params, [&](const auto& reader) -> result<bool> {
+          RowT row{};
+          auto dr = detail::decode_row(reader, row);
+          if (!dr) {
+            return unexpected<error>(std::move(dr).error());
+          }
+          return detail::invoke_each_row(cb, row);
+        });
   }
 
  private:

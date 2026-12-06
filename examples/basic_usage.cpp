@@ -95,9 +95,9 @@ int main() {
 
   // Fluent parameterized query.
   auto adults = db.from<User>()
-                    .where(col<&User::age>() >= 25 &&
-                           col<&User::email>().is_not_null())
-                    .order_by(col<&User::id>().asc())
+                    .where(col<&User::age> >= 25 &&
+                           col<&User::email>.is_not_null())
+                    .order_by<&User::id>()
                     .all();
   if (adults) {
     for (const auto& u : *adults) {
@@ -124,11 +124,11 @@ int main() {
 
   // Join + aggregation.
   auto summary =
-      db.select(col<&User::name>(), ormcxx::count(),
-                ormcxx::sum(col<&Order::amount>()))
+      db.select(col<&User::name>, ormcxx::count(),
+                ormcxx::sum(col<&Order::amount>))
           .from<User>()
-          .inner_join<Order>(col<&User::id>() == col<&Order::user_id>())
-          .group_by(col<&User::name>())
+          .inner_join<Order>(col<&User::id> == col<&Order::user_id>)
+          .group_by<&User::name>()
           .all();
   if (summary && !summary->empty()) {
     const auto& [uname, cnt, total] = summary->front();

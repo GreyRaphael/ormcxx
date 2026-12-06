@@ -122,4 +122,7 @@ struct error {
       error{code, native_code, std::move(message), std::move(sql)});
 }
 
+template <typename T = void>
+using result = expected<T, error>;
+
 }  // namespace ormcxx

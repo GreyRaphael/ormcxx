@@ -378,7 +378,12 @@ class sqlite {
       if (rc == SQLITE_ROW) {
         auto rr = on_row(reader);
         if (!rr) {
-          return rr;
+          return unexpected<error>(std::move(rr).error());
+        }
+        if constexpr (std::same_as<decltype(rr), expected<bool, error>>) {
+          if (!*rr) {
+            break;
+          }
         }
       }
       else if (rc == SQLITE_DONE) {

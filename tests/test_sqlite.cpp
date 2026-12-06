@@ -264,7 +264,7 @@ TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
   CHECK(*upd1 == 1);
 
   auto fetched2 =
-      db.from<User>().where(ormcxx::col<&User::id>() == 2).one();
+      db.from<User>().where(ormcxx::col<&User::id> == 2).one();
   REQUIRE(fetched2.has_value());
   REQUIRE(fetched2->has_value());
   CHECK((*fetched2)->name == "bob_updated");
@@ -279,7 +279,7 @@ TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
   CHECK(*upd_part == 1);
 
   auto fetched2_after =
-      db.from<User>().where(ormcxx::col<&User::id>() == 2).one();
+      db.from<User>().where(ormcxx::col<&User::id> == 2).one();
   REQUIRE(fetched2_after.has_value());
   REQUIRE(fetched2_after->has_value());
   CHECK((*fetched2_after)->name == "bob_updated");
@@ -292,7 +292,7 @@ TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
   CHECK(db.upsert(User{99, "zoe", "zoe@ex.com", 25, Status::Active}).value() ==
         1);
 
-  auto zoe = db.from<User>().where(ormcxx::col<&User::id>() == 99).one();
+  auto zoe = db.from<User>().where(ormcxx::col<&User::id> == 99).one();
   REQUIRE(zoe.has_value());
   REQUIRE(zoe->has_value());
   CHECK((*zoe)->name == "zoe");
@@ -301,8 +301,8 @@ TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
   CHECK(db.upsert(CompositeKv{1, "lang", "cpp"}).value() == 1);
   CHECK(db.upsert(CompositeKv{1, "lang", "c++20"}).value() == 1);
   auto kv = db.from<CompositeKv>()
-                .where(ormcxx::col<&CompositeKv::ns>() == 1 &&
-                       ormcxx::col<&CompositeKv::k>() == "lang")
+                .where(ormcxx::col<&CompositeKv::ns> == 1 &&
+                       ormcxx::col<&CompositeKv::k> == "lang")
                 .one();
   REQUIRE(kv.has_value());
   REQUIRE(kv->has_value());
@@ -322,7 +322,7 @@ TEST_CASE("sqlite CRUD, batch, upsert, partial update, remove") {
 
   // Remove by PK
   CHECK(db.remove(User{99, "", std::nullopt, 0, Status::Active}).value() == 1);
-  CHECK(db.from<User>().where(ormcxx::col<&User::id>() == 99).count().value() ==
+  CHECK(db.from<User>().where(ormcxx::col<&User::id> == 99).count().value() ==
         0);
 
   // Drop table
@@ -363,7 +363,7 @@ TEST_CASE("sqlite all data types roundtrip and null safety") {
   REQUIRE(is_null_check.has_value());
   CHECK(*is_null_check == std::optional<int>{0});
 
-  auto back = db.from<AllTypes>().where(ormcxx::col<&AllTypes::id>() == *id).one();
+  auto back = db.from<AllTypes>().where(ormcxx::col<&AllTypes::id> == *id).one();
   REQUIRE(back.has_value());
   REQUIRE(back->has_value());
   const auto& dst = **back;
@@ -415,7 +415,7 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
 
   // Empty table aggregate scalar returns std::nullopt cleanly
   auto empty_sum =
-      db.select(ormcxx::sum(col<&Order::amount>())).from<Order>().scalar();
+      db.select(ormcxx::sum(col<&Order::amount>)).from<Order>().scalar();
   REQUIRE(empty_sum.has_value());
   CHECK(!empty_sum->has_value());
 
@@ -436,9 +436,9 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
 
   // where + in + like + order_by + limit + offset
   auto adults = db.from<User>()
-                    .where(col<&User::age>() >= 18 &&
-                           col<&User::email>().is_not_null())
-                    .order_by(col<&User::age>().desc())
+                    .where(col<&User::age> >= 18 &&
+                           col<&User::email>.is_not_null())
+                    .order_by(col<&User::age>.desc())
                     .limit(10)
                     .offset(0)
                     .all();
@@ -448,8 +448,8 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
 
   // Deferred param
   auto by_param = db.from<User>()
-                      .where(col<&User::status>() == Status::Active &&
-                             col<&User::name>().param())
+                      .where(col<&User::status> == Status::Active &&
+                             col<&User::name>.param())
                       .one("bob");
   REQUIRE(by_param.has_value());
   REQUIRE(by_param->has_value());
@@ -457,19 +457,19 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
 
   // SQL injection safety check via literal quotes inside parameter
   auto inj = db.from<User>()
-                 .where(col<&User::name>() == "bob' OR '1'='1")
+                 .where(col<&User::name> == "bob' OR '1'='1")
                  .all();
   REQUIRE(inj.has_value());
   CHECK(inj->empty());
 
   // Join + group_by + having + aggregates
-  auto totals = db.select(col<&User::name>(), ormcxx::count(),
-                          ormcxx::sum(col<&Order::amount>()))
+  auto totals = db.select(col<&User::name>, ormcxx::count(),
+                          ormcxx::sum(col<&Order::amount>))
                     .from<User>()
-                    .inner_join<Order>(col<&User::id>() == col<&Order::user_id>())
-                    .group_by(col<&User::name>())
-                    .having(ormcxx::sum(col<&Order::amount>()) > 100)
-                    .order_by(col<&User::name>().asc())
+                    .inner_join<Order>(col<&User::id> == col<&Order::user_id>)
+                    .group_by(col<&User::name>)
+                    .having(ormcxx::sum(col<&Order::amount>) > 100)
+                    .order_by(col<&User::name>.asc())
                     .all();
   REQUIRE(totals.has_value());
   REQUIRE(totals->size() == 1);
@@ -492,14 +492,14 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
 
   // Fluent update & remove
   auto upd_n = db.update<User>()
-                   .set(col<&User::age>(), 23)
-                   .set_null(col<&User::email>())
-                   .where(col<&User::name>() == "bob")
-                   .exec();
+                   .set(col<&User::age>, 23)
+                   .set_null(col<&User::email>)
+                   .where(col<&User::name> == "bob")
+                   .execute();
   REQUIRE(upd_n.has_value());
   CHECK(*upd_n == 1);
 
-  auto rem_n = db.remove<User>().where(col<&User::age>() < 18).exec();
+  auto rem_n = db.remove<User>().where(col<&User::age> < 18).execute();
   REQUIRE(rem_n.has_value());
   CHECK(*rem_n == 1);
   CHECK(db.from<User>().count().value() == 2);
@@ -671,7 +671,7 @@ TEST_CASE("sqlite end-to-end with optional macros") {
   REQUIRE(!tx_fail.has_value());
   CHECK(tx_fail.error().code == ormcxx::errc::execute_failed);
 
-  auto notes = db.from<MacroNote>().order_by(col<&MacroNote::id>().asc()).all();
+  auto notes = db.from<MacroNote>().order_by<&MacroNote::id>().all();
   REQUIRE(notes.has_value());
   REQUIRE(notes->size() == 1);
   CHECK(notes->front().title == "alpha");
@@ -682,4 +682,143 @@ TEST_CASE("sqlite end-to-end with optional macros") {
   REQUIRE(secrets->size() == 1);
   CHECK(secrets->front().note_id() == notes->front().id);
   CHECK(secrets->front().payload() == "secret-payload");
+}
+
+TEST_CASE("sqlite PK trio (find/erase/patch), streaming each, and chrono") {
+  using namespace std::chrono;
+  using ormcxx::col;
+  using ormcxx::set;
+  using sqlite_entities::CompositeKv;
+  using sqlite_entities::Status;
+  using sqlite_entities::User;
+
+  struct ChronoEvent {
+    std::int64_t id{};
+    year_month_day day{};
+    sys_days sday{};
+    sys_seconds sec{};
+    std::optional<sys_time<microseconds>> us{};
+  };
+
+  ormcxx::db<ormcxx::sqlite> db;
+  REQUIRE(db.open(":memory:").has_value());
+  REQUIRE(db.create_table<User>().has_value());
+  REQUIRE(db.create_table<CompositeKv>().has_value());
+  REQUIRE(db.create_table<ChronoEvent>().has_value());
+
+  REQUIRE(db.insert(std::vector<User>{
+      {1, "alice", "alice@ex.com", 30, Status::Active},
+      {2, "bob", std::nullopt, 22, Status::Active},
+      {3, "carol", "c@ex.com", 28, Status::Inactive},
+  }).has_value());
+
+  // find<T>(pk)
+  auto found = db.find<User>(1);
+  REQUIRE(found.has_value());
+  REQUIRE(found->has_value());
+  CHECK((*found)->name == "alice");
+
+  auto missing = db.find<User>(999);
+  REQUIRE(missing.has_value());
+  CHECK(!missing->has_value());
+
+  // patch<T>(pk, set<...>(...)...)
+  auto patched =
+      db.patch<User>(1, set<&User::age>(31), set<&User::email>(std::nullopt));
+  REQUIRE(patched.has_value());
+  CHECK(*patched == 1);
+  auto after_patch = db.find<User>(1);
+  REQUIRE(after_patch.has_value());
+  REQUIRE(after_patch->has_value());
+  CHECK((*after_patch)->age == 31);
+  CHECK(!(*after_patch)->email.has_value());
+
+  // Composite PK find / patch / erase
+  REQUIRE(db.insert(CompositeKv{7, "mode", "debug"}).has_value());
+  auto ckv = db.find<CompositeKv>(7, "mode");
+  REQUIRE(ckv.has_value());
+  REQUIRE(ckv->has_value());
+  CHECK((*ckv)->v == "debug");
+
+  auto ckv_patch = db.patch<CompositeKv>(
+      std::tuple{7, "mode"}, set<&CompositeKv::v>("release"));
+  REQUIRE(ckv_patch.has_value());
+  CHECK(*ckv_patch == 1);
+  CHECK(db.find<CompositeKv>(7, "mode").value()->v == "release");
+
+  auto ckv_erase = db.erase<CompositeKv>(7, "mode");
+  REQUIRE(ckv_erase.has_value());
+  CHECK(*ckv_erase == 1);
+  CHECK(!db.find<CompositeKv>(7, "mode").value().has_value());
+
+  // Single PK erase
+  CHECK(db.erase<User>(3).value() == 1);
+  CHECK(!db.find<User>(3).value().has_value());
+
+  // Streaming each(): full consume, bool early stop, result<void> abort
+  int visited = 0;
+  REQUIRE(db.from<User>()
+              .order_by<&User::id>(ormcxx::desc)
+              .each([&](User&& u) {
+                if (visited == 0) {
+                  CHECK(u.id == 2);
+                }
+                ++visited;
+              })
+              .has_value());
+  CHECK(visited == 2);
+
+  int partial = 0;
+  REQUIRE(db.from<User>()
+              .order_by<&User::id>()
+              .each([&](const User&) {
+                ++partial;
+                return false;  // stop cleanly after first row
+              })
+              .has_value());
+  CHECK(partial == 1);
+
+  auto abort_res = db.from<User>().each(
+      [](const User&) -> ormcxx::result<void> {
+        return ormcxx::make_error(ormcxx::errc::invalid_argument, "stop now");
+      });
+  CHECK(!abort_res.has_value());
+  CHECK(abort_res.error().code == ormcxx::errc::invalid_argument);
+
+  int raw_seen = 0;
+  REQUIRE(db.query_each<std::string>(
+                "SELECT name FROM users WHERE age >= ? ORDER BY id",
+                [&](std::string&& n) {
+                  ++raw_seen;
+                  CHECK(n == "alice");
+                  return ormcxx::result<bool>{false};
+                },
+                20)
+              .has_value());
+  CHECK(raw_seen == 1);
+
+  // Native <chrono> roundtrip
+  const year_month_day d = 2026y / December / 7d;
+  const sys_days sd = d;
+  const sys_seconds sec = sd + 8h + 30min + 15s;
+  const sys_time<microseconds> us = sec + 420000us;
+  REQUIRE(db.insert(ChronoEvent{1, d, sd, sec, us}).has_value());
+
+  auto evs =
+      db.from<ChronoEvent>().where(col<&ChronoEvent::day> == d).all();
+  REQUIRE(evs.has_value());
+  REQUIRE(evs->size() == 1);
+  CHECK(evs->front().day == d);
+  CHECK(evs->front().sday == sd);
+  CHECK(evs->front().sec == sec);
+  CHECK(evs->front().us == us);
+
+  // Invalid date text decode returns type_conversion_failed
+  REQUIRE(db.execute("INSERT INTO ChronoEvent VALUES (2, 'not-a-date', "
+                     "'2026-12-07', '2026-12-07 00:00:00', NULL)")
+              .has_value());
+  auto bad_evs =
+      db.from<ChronoEvent>().where(col<&ChronoEvent::id> == 2).all();
+  CHECK(!bad_evs.has_value());
+  CHECK(bad_evs.error().code == ormcxx::errc::type_conversion_failed);
 }

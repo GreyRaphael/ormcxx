@@ -154,7 +154,7 @@ TEST_CASE("postgresql end-to-end integration") {
   ORMCXX_REQUIRE_OK(db.update<&Account::balance>(partial));
 
   auto fetched =
-      db.from<Account>().where(col<&Account::id>() == *id1).one();
+      db.from<Account>().where(col<&Account::id> == *id1).one();
   INFO((fetched ? "" : fetched.error().describe()));
   REQUIRE(fetched.has_value());
   REQUIRE(fetched->has_value());
@@ -164,11 +164,11 @@ TEST_CASE("postgresql end-to-end integration") {
   CHECK((*fetched)->payload == sample_blob);
 
   ORMCXX_REQUIRE_OK(db.insert(Ledger{0, *id1, 300}));
-  auto joined = db.select(col<&Account::name>(), ormcxx::sum(col<&Ledger::amount>()))
+  auto joined = db.select(col<&Account::name>, ormcxx::sum(col<&Ledger::amount>))
                     .from<Account>()
-                    .inner_join<Ledger>(col<&Account::id>() ==
-                                        col<&Ledger::account_id>())
-                    .group_by(col<&Account::name>())
+                    .inner_join<Ledger>(col<&Account::id> ==
+                                        col<&Ledger::account_id>)
+                    .group_by(col<&Account::name>)
                     .all();
   INFO((joined ? "" : joined.error().describe()));
   REQUIRE(joined.has_value());

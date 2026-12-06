@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <chrono>
 #include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <string>
@@ -140,6 +143,37 @@ template <typename T>
 inline constexpr bool is_db_text_v = is_db_text<std::remove_cvref_t<T>>::value;
 
 template <typename T>
+struct is_chrono_date : std::false_type {};
+
+template <>
+struct is_chrono_date<std::chrono::year_month_day> : std::true_type {};
+
+template <>
+struct is_chrono_date<std::chrono::sys_days> : std::true_type {};
+
+template <typename T>
+inline constexpr bool is_chrono_date_v =
+    is_chrono_date<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+struct is_chrono_timestamp : std::false_type {};
+
+template <>
+struct is_chrono_timestamp<std::chrono::sys_seconds> : std::true_type {};
+
+template <>
+struct is_chrono_timestamp<std::chrono::sys_time<std::chrono::milliseconds>>
+    : std::true_type {};
+
+template <>
+struct is_chrono_timestamp<std::chrono::sys_time<std::chrono::microseconds>>
+    : std::true_type {};
+
+template <typename T>
+inline constexpr bool is_chrono_timestamp_v =
+    is_chrono_timestamp<std::remove_cvref_t<T>>::value;
+
+template <typename T>
 struct is_blob : std::false_type {};
 
 template <>
@@ -200,7 +234,9 @@ concept sql_base_scalar =
     std::same_as<std::remove_cvref_t<T>, std::string> ||
     is_char_array_v<T> ||
     is_blob_v<T> ||
-    is_db_text_v<T>;
+    is_db_text_v<T> ||
+    is_chrono_date_v<T> ||
+    is_chrono_timestamp_v<T>;
 
 template <typename T>
 concept sql_scalar =
@@ -256,6 +292,197 @@ namespace detail {
   return static_cast<std::size_t>(pos - data);
 }
 
+[[nodiscard]] inline std::string format_iso_date(
+    std::chrono::year_month_day ymd) {
+  char buf[32];
+  const int n = std::snprintf(
+      buf, sizeof(buf), "%04d-%02u-%02u", static_cast<int>(ymd.year()),
+      static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+}
+
+template <typename Dur>
+[[nodiscard]] inline std::string format_iso_timestamp(
+    std::chrono::sys_time<Dur> tp) {
+  const auto dp = std::chrono::floor<std::chrono::days>(tp);
+  const std::chrono::year_month_day ymd{dp};
+  const std::chrono::hh_mm_ss<Dur> tod{tp - dp};
+  char buf[64];
+  int n = 0;
+  if constexpr (std::same_as<Dur, std::chrono::seconds>) {
+    n = std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u %02lld:%02lld:%02lld",
+                      static_cast<int>(ymd.year()),
+                      static_cast<unsigned>(ymd.month()),
+                      static_cast<unsigned>(ymd.day()),
+                      static_cast<long long>(tod.hours().count()),
+                      static_cast<long long>(tod.minutes().count()),
+                      static_cast<long long>(tod.seconds().count()));
+  }
+  else {
+    const auto sub_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            tod.subseconds())
+                            .count();
+    if (sub_us == 0) {
+      n = std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u %02lld:%02lld:%02lld",
+                        static_cast<int>(ymd.year()),
+                        static_cast<unsigned>(ymd.month()),
+                        static_cast<unsigned>(ymd.day()),
+                        static_cast<long long>(tod.hours().count()),
+                        static_cast<long long>(tod.minutes().count()),
+                        static_cast<long long>(tod.seconds().count()));
+    }
+    else {
+      n = std::snprintf(
+          buf, sizeof(buf), "%04d-%02u-%02u %02lld:%02lld:%02lld.%06lld",
+          static_cast<int>(ymd.year()), static_cast<unsigned>(ymd.month()),
+          static_cast<unsigned>(ymd.day()),
+          static_cast<long long>(tod.hours().count()),
+          static_cast<long long>(tod.minutes().count()),
+          static_cast<long long>(tod.seconds().count()),
+          static_cast<long long>(sub_us));
+    }
+  }
+  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+}
+
+[[nodiscard]] inline bool parse_two_digits(std::string_view sv,
+                                           std::size_t pos,
+                                           unsigned& out) noexcept {
+  if (pos + 2 > sv.size()) {
+    return false;
+  }
+  const char a = sv[pos];
+  const char b = sv[pos + 1];
+  if (a < '0' || a > '9' || b < '0' || b > '9') {
+    return false;
+  }
+  out = static_cast<unsigned>((a - '0') * 10 + (b - '0'));
+  return true;
+}
+
+[[nodiscard]] inline std::optional<std::chrono::year_month_day>
+parse_iso_date_prefix(std::string_view sv, std::size_t& consumed) noexcept {
+  if (sv.empty()) {
+    return std::nullopt;
+  }
+  const std::size_t search_from = (sv[0] == '-' || sv[0] == '+') ? 1 : 0;
+  const std::size_t dash1 = sv.find('-', search_from);
+  if (dash1 == std::string_view::npos || dash1 == search_from ||
+      dash1 + 6 > sv.size() || sv[dash1 + 3] != '-') {
+    return std::nullopt;
+  }
+  int y = 0;
+  const char* begin = sv.data();
+  const char* end = sv.data() + dash1;
+  auto [ptr, ec] = std::from_chars(begin, end, y);
+  if (ec != std::errc{} || ptr != end) {
+    return std::nullopt;
+  }
+  unsigned m = 0;
+  unsigned d = 0;
+  if (!parse_two_digits(sv, dash1 + 1, m) ||
+      !parse_two_digits(sv, dash1 + 4, d)) {
+    return std::nullopt;
+  }
+  const std::chrono::year_month_day ymd{
+      std::chrono::year{y}, std::chrono::month{m}, std::chrono::day{d}};
+  if (!ymd.ok()) {
+    return std::nullopt;
+  }
+  consumed = dash1 + 6;
+  return ymd;
+}
+
+[[nodiscard]] inline std::optional<std::chrono::year_month_day> parse_iso_date(
+    std::string_view sv) noexcept {
+  std::size_t pos = 0;
+  auto ymd = parse_iso_date_prefix(sv, pos);
+  if (!ymd || pos != sv.size()) {
+    return std::nullopt;
+  }
+  return ymd;
+}
+
+template <typename Dur>
+[[nodiscard]] inline std::optional<std::chrono::sys_time<Dur>>
+parse_iso_timestamp(std::string_view sv) noexcept {
+  std::size_t pos = 0;
+  auto ymd = parse_iso_date_prefix(sv, pos);
+  if (!ymd || pos >= sv.size() ||
+      (sv[pos] != ' ' && sv[pos] != 'T' && sv[pos] != 't')) {
+    return std::nullopt;
+  }
+  ++pos;
+  if (pos + 8 > sv.size() || sv[pos + 2] != ':' || sv[pos + 5] != ':') {
+    return std::nullopt;
+  }
+  unsigned hh = 0;
+  unsigned mm = 0;
+  unsigned ss = 0;
+  if (!parse_two_digits(sv, pos, hh) ||
+      !parse_two_digits(sv, pos + 3, mm) ||
+      !parse_two_digits(sv, pos + 6, ss) || hh > 23 || mm > 59 || ss > 59) {
+    return std::nullopt;
+  }
+  pos += 8;
+
+  std::int64_t frac_ns = 0;
+  if (pos < sv.size() && sv[pos] == '.') {
+    ++pos;
+    if (pos >= sv.size() || sv[pos] < '0' || sv[pos] > '9') {
+      return std::nullopt;
+    }
+    std::int64_t scale = 100000000LL;
+    while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') {
+      if (scale > 0) {
+        frac_ns += static_cast<std::int64_t>(sv[pos] - '0') * scale;
+        scale /= 10;
+      }
+      ++pos;
+    }
+  }
+
+  std::chrono::seconds tz_offset{0};
+  if (pos < sv.size()) {
+    if (sv[pos] == 'Z' || sv[pos] == 'z') {
+      ++pos;
+    }
+    else if (sv[pos] == '+' || sv[pos] == '-') {
+      const int sign = (sv[pos] == '+') ? 1 : -1;
+      ++pos;
+      unsigned tz_h = 0;
+      unsigned tz_m = 0;
+      if (!parse_two_digits(sv, pos, tz_h) || tz_h > 23) {
+        return std::nullopt;
+      }
+      pos += 2;
+      if (pos < sv.size()) {
+        if (sv[pos] == ':') {
+          ++pos;
+        }
+        if (!parse_two_digits(sv, pos, tz_m) || tz_m > 59) {
+          return std::nullopt;
+        }
+        pos += 2;
+      }
+      tz_offset = std::chrono::seconds{
+          sign * (static_cast<int>(tz_h) * 3600 + static_cast<int>(tz_m) * 60)};
+    }
+  }
+
+  if (pos != sv.size()) {
+    return std::nullopt;
+  }
+
+  const auto sub = std::chrono::duration_cast<Dur>(
+      std::chrono::nanoseconds{frac_ns});
+  const auto tp = std::chrono::sys_days{*ymd} + std::chrono::hours{hh} +
+                  std::chrono::minutes{mm} + std::chrono::seconds{ss} + sub -
+                  tz_offset;
+  return std::chrono::sys_time<Dur>{
+      std::chrono::duration_cast<Dur>(tp.time_since_epoch())};
+}
+
 }  // namespace detail
 
 template <sql_bind_value T>
@@ -304,6 +531,15 @@ template <sql_bind_value T>
   else if constexpr (is_db_text_v<U>) {
     return val.value;
   }
+  else if constexpr (std::same_as<U, std::chrono::year_month_day>) {
+    return detail::format_iso_date(val);
+  }
+  else if constexpr (std::same_as<U, std::chrono::sys_days>) {
+    return detail::format_iso_date(std::chrono::year_month_day{val});
+  }
+  else if constexpr (is_chrono_timestamp_v<U>) {
+    return detail::format_iso_timestamp(val);
+  }
   else if constexpr (std::same_as<U, const char*> || std::same_as<U, char*>) {
     if (val == nullptr) {
       return std::monostate{};
@@ -351,5 +587,12 @@ inline constexpr bool is_reflect_excluded_v<ormcxx::timestamp> = true;
 template <int Precision, int Scale>
 inline constexpr bool is_reflect_excluded_v<ormcxx::decimal<Precision, Scale>> =
     true;
+
+template <>
+inline constexpr bool is_reflect_excluded_v<std::chrono::year_month_day> = true;
+
+template <typename Dur>
+inline constexpr bool is_reflect_excluded_v<
+    std::chrono::time_point<std::chrono::system_clock, Dur>> = true;
 
 }  // namespace refl

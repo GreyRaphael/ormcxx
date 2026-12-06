@@ -611,7 +611,12 @@ class mysql {
 
       auto rr = on_row(reader);
       if (!rr) {
-        return rr;
+        return unexpected<error>(std::move(rr).error());
+      }
+      if constexpr (std::same_as<decltype(rr), expected<bool, error>>) {
+        if (!*rr) {
+          break;
+        }
       }
     }
 

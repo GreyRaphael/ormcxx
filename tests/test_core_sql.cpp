@@ -2,6 +2,7 @@
 #include "doctest.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -236,9 +237,9 @@ static_assert(
 static_assert(
     ormcxx::entity_meta<test_entities::User>::non_pk_column_count == 7);
 static_assert(
-    ormcxx::col<&test_entities::User::username>().table == "users");
+    ormcxx::col<&test_entities::User::username>.table == "users");
 static_assert(
-    ormcxx::col<&test_entities::User::username>().name == "user_name");
+    ormcxx::col<&test_entities::User::username>.name == "user_name");
 
 static_assert(
     ormcxx::entity_meta<test_entities::CompositeItem>::primary_key_count == 2);
@@ -527,6 +528,42 @@ TEST_CASE("DDL and CRUD SQL generation across dialects") {
         "\"item_key\" = $2");
 }
 
+namespace constraint_probes {
+
+template <typename Q, typename... Args>
+concept can_to_sql = requires(const Q& q, Args&&... args) {
+  q.to_sql(ormcxx::dialect_kind::sqlite, std::forward<Args>(args)...);
+};
+
+template <typename T, typename Cond>
+concept can_where = requires(Cond&& cond) {
+  ormcxx::from<T>().where(std::forward<Cond>(cond));
+};
+
+template <typename T, typename Item>
+concept can_order_by = requires(Item&& item) {
+  ormcxx::from<T>().order_by(std::forward<Item>(item));
+};
+
+template <typename T, auto MemberPtr>
+concept can_group_by = requires {
+  ormcxx::from<T>().template group_by<MemberPtr>();
+};
+
+template <typename Proj, typename FromT>
+concept can_select_from_to_sql = requires(Proj&& proj) {
+  ormcxx::select(std::forward<Proj>(proj))
+      .template from<FromT>()
+      .to_sql(ormcxx::dialect_kind::sqlite);
+};
+
+template <typename T, typename JoinT, typename Cond>
+concept can_inner_join = requires(Cond&& cond) {
+  ormcxx::from<T>().template inner_join<JoinT>(std::forward<Cond>(cond));
+};
+
+}  // namespace constraint_probes
+
 TEST_CASE("fluent DSL parameterized SQL generation") {
   using ormcxx::col;
   using test_entities::Order;
@@ -536,11 +573,11 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
     std::vector<int> ids{1, 2, 3};
     auto built =
         ormcxx::from<User>()
-            .where(col<&User::id>().in(ids) &&
-                   col<&User::username>().like("al%") &&
-                   col<&User::id>().between(1, 100) &&
-                   col<&User::email>().is_not_null())
-            .order_by(col<&User::id>().desc(), col<&User::username>())
+            .where(col<&User::id>.in(ids) &&
+                   col<&User::username>.like("al%") &&
+                   col<&User::id>.between(1, 100) &&
+                   col<&User::email>.is_not_null())
+            .order_by(col<&User::id>.desc(), col<&User::username>)
             .limit(20)
             .offset(5)
             .to_sql(ormcxx::dialect_kind::postgresql);
@@ -566,13 +603,13 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
   SUBCASE("empty IN / NOT IN ranges are safe") {
     std::vector<int> empty_ids;
     auto q_in = ormcxx::from<User>()
-                    .where(col<&User::id>().in(empty_ids))
+                    .where(col<&User::id>.in(empty_ids))
                     .to_sql(ormcxx::dialect_kind::sqlite);
     REQUIRE(q_in.has_value());
     CHECK(q_in->sql.find("WHERE (1 = 0)") != std::string::npos);
 
     auto q_not_in = ormcxx::from<User>()
-                        .where(col<&User::id>().not_in(empty_ids))
+                        .where(col<&User::id>.not_in(empty_ids))
                         .to_sql(ormcxx::dialect_kind::sqlite);
     REQUIRE(q_not_in.has_value());
     CHECK(q_not_in->sql.find("WHERE (1 = 1)") != std::string::npos);
@@ -580,15 +617,15 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
 
   SUBCASE("select + multi join + group_by + having + aggregates") {
     auto built =
-        ormcxx::select(col<&User::username>(), ormcxx::count(),
-                       ormcxx::sum(col<&Order::amount>()))
+        ormcxx::select(col<&User::username>, ormcxx::count(),
+                       ormcxx::sum(col<&Order::amount>))
             .from<User>()
-            .inner_join<Order>(col<&User::id>() == col<&Order::user_id>())
+            .inner_join<Order>(col<&User::id> == col<&Order::user_id>)
             .left_join<test_entities::CompositeItem>(
-                col<&User::id>() == col<&test_entities::CompositeItem::tenant_id>())
-            .where(!(col<&Order::amount>() < 0))
-            .group_by(col<&User::username>())
-            .having(ormcxx::sum(col<&Order::amount>()) >= 500)
+                col<&User::id> == col<&test_entities::CompositeItem::tenant_id>)
+            .where(!(col<&Order::amount> < 0))
+            .group_by<&User::username>()
+            .having(ormcxx::sum(col<&Order::amount>) >= 500)
             .to_sql(ormcxx::dialect_kind::mysql);
     REQUIRE(built.has_value());
     CHECK(built->sql ==
@@ -604,9 +641,9 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
     CHECK(std::get<std::int64_t>(built->params[1]) == 500);
   }
 
-  SUBCASE("deferred param binding and arg count validation") {
+  SUBCASE("deferred param, arg<T>, compile-time scoping and arg checking") {
     auto q = ormcxx::from<User>().where(
-        col<&User::id>() > 10 && col<&User::username>().param());
+        col<&User::id> > 10 && col<&User::username>.param());
 
     auto ok_sql = q.to_sql(ormcxx::dialect_kind::postgresql, "alice");
     REQUIRE(ok_sql.has_value());
@@ -624,20 +661,50 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
           std::string::npos);
     REQUIRE(ok_duck->params.size() == 2);
 
-    auto too_few = q.to_sql(ormcxx::dialect_kind::sqlite);
-    CHECK(!too_few.has_value());
-    CHECK(too_few.error().code == ormcxx::errc::invalid_argument);
+    // Explicit typed arg<T> + NTTP order_by<&User::id>(desc)
+    auto q_arg = ormcxx::from<User>()
+                     .where(col<&User::username>.like(ormcxx::arg<std::string_view>))
+                     .order_by<&User::id>(ormcxx::desc);
+    auto sql_arg = q_arg.to_sql(ormcxx::dialect_kind::postgresql, "al%");
+    REQUIRE(sql_arg.has_value());
+    CHECK(sql_arg->sql.find("ORDER BY \"users\".\"id\" DESC") !=
+          std::string::npos);
 
-    auto too_many = q.to_sql(ormcxx::dialect_kind::sqlite, "alice", 99);
-    CHECK(!too_many.has_value());
-    CHECK(too_many.error().code == ormcxx::errc::invalid_argument);
+    // Compile-time acceptance & rejection of args and foreign tables
+    using Q = decltype(q);
+    static_assert(constraint_probes::can_to_sql<Q, const char*>);
+    static_assert(!constraint_probes::can_to_sql<Q>);
+    static_assert(!constraint_probes::can_to_sql<Q, const char*, int>);
+    static_assert(!constraint_probes::can_to_sql<Q, int>);
+    static_assert(
+        constraint_probes::can_where<User, decltype(col<&User::id> > 0)>);
+    static_assert(
+        !constraint_probes::can_where<User, decltype(col<&Order::amount> > 0)>);
+    static_assert(
+        constraint_probes::can_order_by<User, decltype(col<&User::id>)>);
+    static_assert(
+        !constraint_probes::can_order_by<User, decltype(col<&Order::amount>)>);
+    static_assert(constraint_probes::can_group_by<User, &User::id>);
+    static_assert(!constraint_probes::can_group_by<User, &Order::amount>);
+    static_assert(
+        constraint_probes::can_select_from_to_sql<decltype(col<&User::id>),
+                                                  User>);
+    static_assert(
+        !constraint_probes::can_select_from_to_sql<decltype(col<&Order::amount>),
+                                                   User>);
+    static_assert(
+        constraint_probes::can_inner_join<
+            User, Order, decltype(col<&User::id> == col<&Order::user_id>)>);
+    static_assert(!constraint_probes::can_inner_join<
+                  User, Order,
+                  decltype(col<&test_entities::CompositeItem::qty> > 0)>);
   }
 
-  SUBCASE("update_query and remove_query") {
+  SUBCASE("update_query, remove_query, and find_by_pk SQL") {
     auto upd = ormcxx::update<User>()
-                   .set(col<&User::username>(), "bob")
-                   .set_null(col<&User::email>())
-                   .where(col<&User::id>() == 7)
+                   .set<&User::username>("bob")
+                   .set_null<&User::email>()
+                   .where(col<&User::id> == 7)
                    .to_sql(ormcxx::dialect_kind::postgresql);
     REQUIRE(upd.has_value());
     CHECK(upd->sql ==
@@ -647,18 +714,36 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
     CHECK(std::get<std::string>(upd->params[0]) == "bob");
     CHECK(std::get<std::int64_t>(upd->params[1]) == 7);
 
+    auto upd_param = ormcxx::update<User>()
+                         .set<&User::username>(ormcxx::param)
+                         .where(col<&User::id> == ormcxx::arg<std::int64_t>)
+                         .to_sql(ormcxx::dialect_kind::sqlite, "carol", 12);
+    REQUIRE(upd_param.has_value());
+    CHECK(upd_param->sql ==
+          "UPDATE \"users\" SET \"user_name\" = ? WHERE (\"id\" = ?)");
+    REQUIRE(upd_param->params.size() == 2);
+    CHECK(std::get<std::string>(upd_param->params[0]) == "carol");
+    CHECK(std::get<std::int64_t>(upd_param->params[1]) == 12);
+
     auto empty_upd = ormcxx::update<User>().to_sql_all(
         ormcxx::dialect_kind::sqlite);
     CHECK(!empty_upd.has_value());
     CHECK(empty_upd.error().code == ormcxx::errc::invalid_sql);
 
     auto rem = ormcxx::remove<User>()
-                   .where(col<&User::id>() == 9)
+                   .where(col<&User::id> == 9)
                    .to_sql(ormcxx::dialect_kind::mysql);
     REQUIRE(rem.has_value());
     CHECK(rem->sql == "DELETE FROM `users` WHERE (`id` = ?)");
     REQUIRE(rem->params.size() == 1);
     CHECK(std::get<std::int64_t>(rem->params[0]) == 9);
+
+    CHECK(ormcxx::build_find_by_pk_sql<test_entities::CompositeItem>(
+              ormcxx::dialect_kind::postgresql) ==
+          "SELECT \"composite_items\".\"tenant_id\", "
+          "\"composite_items\".\"item_key\", \"composite_items\".\"qty\" "
+          "FROM \"composite_items\" WHERE \"tenant_id\" = $1 AND "
+          "\"item_key\" = $2 LIMIT 1");
   }
 }
 
@@ -781,4 +866,70 @@ TEST_CASE("optional macros: schema and expected error propagation") {
     CHECK(err2.error().code == ormcxx::errc::prepare_failed);
     CHECK(err2.error().message == "pair failed");
   }
+}
+
+TEST_CASE("result<T> alias and native C++20 chrono mapping") {
+  using namespace std::chrono;
+
+  ormcxx::result<int> ok_r = 42;
+  CHECK(ok_r.has_value());
+  CHECK(*ok_r == 42);
+  ormcxx::result<> void_ok{};
+  CHECK(void_ok.has_value());
+
+  // Schema SQL types
+  CHECK(ormcxx::sql_type_name<year_month_day>(ormcxx::dialect_kind::sqlite) ==
+        "TEXT");
+  CHECK(ormcxx::sql_type_name<year_month_day>(
+            ormcxx::dialect_kind::postgresql) == "DATE");
+  CHECK(ormcxx::sql_type_name<sys_days>(ormcxx::dialect_kind::duckdb) ==
+        "DATE");
+  CHECK(ormcxx::sql_type_name<sys_seconds>(ormcxx::dialect_kind::mysql) ==
+        "DATETIME");
+  CHECK(ormcxx::sql_type_name<sys_time<microseconds>>(
+            ormcxx::dialect_kind::postgresql) == "TIMESTAMP");
+
+  // Date & timestamp formatting and parsing
+  const year_month_day ymd = 2026y / December / 7d;
+  const auto ymd_val = ormcxx::to_sql_value(ymd);
+  CHECK(std::get<std::string>(ymd_val) == "2026-12-07");
+  CHECK(ormcxx::detail::parse_iso_date("2026-12-07") == ymd);
+  CHECK(!ormcxx::detail::parse_iso_date("2026-02-30").has_value());
+  CHECK(!ormcxx::detail::parse_iso_date("2026-12-07 extra").has_value());
+
+  const auto tp_sec = sys_days{2026y / December / 7d} + 14h + 5min + 9s;
+  CHECK(std::get<std::string>(ormcxx::to_sql_value(tp_sec)) ==
+        "2026-12-07 14:05:09");
+  CHECK(ormcxx::detail::parse_iso_timestamp<seconds>("2026-12-07T14:05:09Z") ==
+        tp_sec);
+
+  const sys_time<microseconds> tp_us = tp_sec + 123456us;
+  CHECK(std::get<std::string>(ormcxx::to_sql_value(tp_us)) ==
+        "2026-12-07 14:05:09.123456");
+  CHECK(ormcxx::detail::parse_iso_timestamp<microseconds>(
+            "2026-12-07 14:05:09.123456") == tp_us);
+
+  // Pre-1970 subsecond timestamp uses floor<days> cleanly
+  const sys_time<microseconds> pre_epoch =
+      sys_days{1969y / December / 31d} + 23h + 59min + 59s + 500000us;
+  CHECK(std::get<std::string>(ormcxx::to_sql_value(pre_epoch)) ==
+        "1969-12-31 23:59:59.500000");
+  CHECK(ormcxx::detail::parse_iso_timestamp<microseconds>(
+            "1969-12-31 23:59:59.500000") == pre_epoch);
+
+  // Reflectable entity with chrono fields directly
+  struct ChronoLog {
+    std::int64_t id{};
+    year_month_day biz_date{};
+    sys_seconds created_at{};
+    std::optional<sys_time<microseconds>> updated_at{};
+  };
+  static_assert(ormcxx::entity_type<ChronoLog>);
+  static_assert(ormcxx::entity_meta<ChronoLog>::column_count == 4);
+  const auto ddl =
+      ormcxx::build_create_table_sql<ChronoLog>(ormcxx::dialect_kind::duckdb);
+  CHECK(ddl ==
+        "CREATE TABLE IF NOT EXISTS \"ChronoLog\" ("
+        "\"id\" BIGINT, \"biz_date\" DATE, \"created_at\" TIMESTAMP, "
+        "\"updated_at\" TIMESTAMP)");
 }

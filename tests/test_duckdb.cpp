@@ -218,7 +218,7 @@ TEST_CASE("duckdb CRUD, batch, upsert, partial update, remove, and drop") {
 
   // Read back all ordered
   auto users =
-      db.from<User>().order_by(ormcxx::col<&User::id>().asc()).all();
+      db.from<User>().order_by(ormcxx::col<&User::id>.asc()).all();
   REQUIRE(users.has_value());
   REQUIRE(users->size() == 4);
   CHECK((*users)[0].name == "alice");
@@ -237,7 +237,7 @@ TEST_CASE("duckdb CRUD, batch, upsert, partial update, remove, and drop") {
             .value() == 1);
 
   auto alice_reloaded =
-      db.from<User>().where(ormcxx::col<&User::id>() == alice.id).one();
+      db.from<User>().where(ormcxx::col<&User::id> == alice.id).one();
   REQUIRE(alice_reloaded.has_value());
   REQUIRE(alice_reloaded->has_value());
   CHECK((*alice_reloaded)->age == 30);
@@ -247,8 +247,8 @@ TEST_CASE("duckdb CRUD, batch, upsert, partial update, remove, and drop") {
   CHECK(db.upsert(CompositeKv{1, "lang", "cpp"}).value() == 1);
   CHECK(db.upsert(CompositeKv{1, "lang", "c++20"}).value() == 1);
   auto kv = db.from<CompositeKv>()
-                .where(ormcxx::col<&CompositeKv::ns>() == 1 &&
-                       ormcxx::col<&CompositeKv::k>() == "lang")
+                .where(ormcxx::col<&CompositeKv::ns> == 1 &&
+                       ormcxx::col<&CompositeKv::k> == "lang")
                 .one();
   REQUIRE(kv.has_value());
   REQUIRE(kv->has_value());
@@ -268,7 +268,7 @@ TEST_CASE("duckdb CRUD, batch, upsert, partial update, remove, and drop") {
 
   // Remove by PK
   CHECK(db.remove(User{4, "", std::nullopt, 0, Status::Active}).value() == 1);
-  CHECK(db.from<User>().where(ormcxx::col<&User::id>() == 4).count().value() ==
+  CHECK(db.from<User>().where(ormcxx::col<&User::id> == 4).count().value() ==
         0);
 
   // Drop table and associated sequence cleanly
@@ -362,7 +362,7 @@ TEST_CASE("duckdb fluent DSL, joins, hugeint aggregates, and raw SQL") {
 
   // Empty table aggregate scalar returns std::nullopt cleanly
   auto empty_sum =
-      db.select(ormcxx::sum(col<&Order::amount>())).from<Order>().scalar();
+      db.select(ormcxx::sum(col<&Order::amount>)).from<Order>().scalar();
   REQUIRE(empty_sum.has_value());
   CHECK(!empty_sum->has_value());
 
@@ -383,9 +383,9 @@ TEST_CASE("duckdb fluent DSL, joins, hugeint aggregates, and raw SQL") {
 
   // where + order_by + limit + offset
   auto adults = db.from<User>()
-                    .where(col<&User::age>() >= 18 &&
-                           col<&User::email>().is_not_null())
-                    .order_by(col<&User::age>().desc())
+                    .where(col<&User::age> >= 18 &&
+                           col<&User::email>.is_not_null())
+                    .order_by(col<&User::age>.desc())
                     .limit(10)
                     .offset(0)
                     .all();
@@ -395,20 +395,20 @@ TEST_CASE("duckdb fluent DSL, joins, hugeint aggregates, and raw SQL") {
 
   // Deferred param
   auto by_param = db.from<User>()
-                      .where(col<&User::status>() == Status::Active &&
-                             col<&User::name>().param())
+                      .where(col<&User::status> == Status::Active &&
+                             col<&User::name>.param())
                       .one("bob");
   REQUIRE(by_param.has_value());
   REQUIRE(by_param->has_value());
   CHECK((*by_param)->age == 22);
 
   // Join + group_by + having + aggregate (DuckDB SUM(BIGINT) -> HUGEINT)
-  auto agg = db.select(col<&User::name>(), ormcxx::count(),
-                       ormcxx::sum(col<&Order::amount>()))
+  auto agg = db.select(col<&User::name>, ormcxx::count(),
+                       ormcxx::sum(col<&Order::amount>))
                  .from<User>()
-                 .inner_join<Order>(col<&User::id>() == col<&Order::user_id>())
-                 .group_by(col<&User::name>())
-                 .having(ormcxx::sum(col<&Order::amount>()) >= 100)
+                 .inner_join<Order>(col<&User::id> == col<&Order::user_id>)
+                 .group_by(col<&User::name>)
+                 .having(ormcxx::sum(col<&Order::amount>) >= 100)
                  .all();
   REQUIRE(agg.has_value());
   REQUIRE(agg->size() == 1);
@@ -438,14 +438,14 @@ TEST_CASE("duckdb fluent DSL, joins, hugeint aggregates, and raw SQL") {
 
   // Fluent update & remove
   auto upd_cnt = db.update<User>()
-                     .set(col<&User::age>(), 35)
-                     .where(col<&User::name>() == "alice")
-                     .exec();
+                     .set(col<&User::age>, 35)
+                     .where(col<&User::name> == "alice")
+                     .execute();
   REQUIRE(upd_cnt.has_value());
   CHECK(*upd_cnt == 1);
 
   auto rem_cnt =
-      db.remove<Order>().where(col<&Order::item>() == "mouse").exec();
+      db.remove<Order>().where(col<&Order::item> == "mouse").execute();
   REQUIRE(rem_cnt.has_value());
   CHECK(*rem_cnt == 1);
 
@@ -487,7 +487,7 @@ TEST_CASE("duckdb transactions and optional macro error propagation") {
   });
   REQUIRE(!tx_fail.has_value());
 
-  auto notes = db.from<MacroNote>().order_by(col<&MacroNote::id>().asc()).all();
+  auto notes = db.from<MacroNote>().order_by(col<&MacroNote::id>.asc()).all();
   REQUIRE(notes.has_value());
   REQUIRE(notes->size() == 1);
   CHECK(notes->front().title == "alpha");
