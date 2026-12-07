@@ -222,7 +222,8 @@ TEST_CASE("postgresql end-to-end integration") {
   CHECK(db.from<Ledger>().count().value() == 1);
 
   // Early-stop query_one / each() inside an active transaction must not abort tx
-  auto tx_early = db.transaction([&](auto& tx) -> ormcxx::result<void> {
+  auto tx_early = db.transaction(
+      [&](ormcxx::tx<ormcxx::postgresql>& tx) -> ormcxx::result<void> {
     auto first_acc =
         tx.query_one<Account>("SELECT id, name, email, active, role, balance, "
                               "payload, created_date FROM ormcxx_test_accounts "
@@ -279,15 +280,17 @@ TEST_CASE("postgresql end-to-end integration") {
 
   // Prepared statement destroyed inside active tx is deferred and deallocated
   // once the transaction commits
-  ORMCXX_REQUIRE_OK(db.transaction([&](auto& tx) -> ormcxx::result<void> {
-    auto pq =
-        tx.prepare(tx.from<Account>().where(col<&Account::id> == arg<std::int64_t>));
-    ORMCXX_REQUIRE_OK(pq);
-    auto r = pq->one(*id1);
-    ORMCXX_REQUIRE_OK(r);
-    REQUIRE(r->has_value());
-    return {};
-  }));
+  auto tx_prep = db.transaction(
+      [&](ormcxx::tx<ormcxx::postgresql>& tx) -> ormcxx::result<void> {
+        auto pq = tx.prepare(
+            tx.from<Account>().where(col<&Account::id> == arg<std::int64_t>));
+        ORMCXX_REQUIRE_OK(pq);
+        auto r = pq->one(*id1);
+        ORMCXX_REQUIRE_OK(r);
+        REQUIRE(r->has_value());
+        return {};
+      });
+  ORMCXX_REQUIRE_OK(tx_prep);
   ORMCXX_REQUIRE_OK(db.ping());
 
   ormcxx::connection_pool<ormcxx::postgresql> pool(
