@@ -81,7 +81,7 @@ struct error {
 
   [[nodiscard]] constexpr bool ok() const noexcept { return code == errc::ok; }
 
-  constexpr bool operator==(const error&) const noexcept = default;
+  bool operator==(const error&) const noexcept = default;
 
   [[nodiscard]] std::string describe() const {
     std::string out;

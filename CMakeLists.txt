@@ -71,7 +71,7 @@ endfunction()
 
 if(ORMCXX_ENABLE_SQLITE3)
     find_package(SQLite3 REQUIRED)
-    ormcxx_define_backend_target(ormcxx_sqlite ormcxx::sqlite LIBS SQLite::SQLite3)
+    ormcxx_define_backend_target(ormcxx_sqlite ormcxx::sqlite LIBS SQLite::SQLite3 ${CMAKE_DL_LIBS})
 endif()
 
 if(ORMCXX_ENABLE_MYSQL)
