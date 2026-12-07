@@ -8,6 +8,7 @@
 #  error "DuckDB <duckdb.h> header not found"
 #endif
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <concepts>
@@ -404,7 +405,11 @@ template <typename SignedInt>
   const int n = std::snprintf(
       buf, sizeof(buf), "%04d-%02u-%02u", static_cast<int>(ds.year),
       static_cast<unsigned>(ds.month), static_cast<unsigned>(ds.day));
-  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+  if (n <= 0) {
+    return std::string{};
+  }
+  const std::size_t len = (std::min)(static_cast<std::size_t>(n), sizeof(buf) - 1);
+  return std::string(buf, len);
 }
 
 [[nodiscard]] inline std::string format_duckdb_time(duckdb_time t) {
@@ -424,7 +429,11 @@ template <typename SignedInt>
                       static_cast<unsigned>(ts.sec),
                       static_cast<int>(ts.micros));
   }
-  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+  if (n <= 0) {
+    return std::string{};
+  }
+  const std::size_t len = (std::min)(static_cast<std::size_t>(n), sizeof(buf) - 1);
+  return std::string(buf, len);
 }
 
 [[nodiscard]] inline std::string format_duckdb_timestamp(duckdb_timestamp tp) {
@@ -448,7 +457,11 @@ template <typename SignedInt>
         static_cast<unsigned>(ts.time.min), static_cast<unsigned>(ts.time.sec),
         static_cast<int>(ts.time.micros));
   }
-  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+  if (n <= 0) {
+    return std::string{};
+  }
+  const std::size_t len = (std::min)(static_cast<std::size_t>(n), sizeof(buf) - 1);
+  return std::string(buf, len);
 }
 
 [[nodiscard]] inline std::string_view string_t_view(
@@ -771,12 +784,32 @@ class duckdb_row_reader {
       case DUCKDB_TYPE_TIMESTAMP_TZ:
         return format_duckdb_timestamp(
             chunk_col_data<duckdb_timestamp>(cm.data)[row_]);
-      case DUCKDB_TYPE_TIMESTAMP_S:
-        return format_duckdb_timestamp(duckdb_timestamp{
-            chunk_col_data<std::int64_t>(cm.data)[row_] * 1000000LL});
-      case DUCKDB_TYPE_TIMESTAMP_MS:
-        return format_duckdb_timestamp(duckdb_timestamp{
-            chunk_col_data<std::int64_t>(cm.data)[row_] * 1000LL});
+      case DUCKDB_TYPE_TIMESTAMP_S: {
+        const auto sec = chunk_col_data<std::int64_t>(cm.data)[row_];
+        constexpr std::int64_t max_sec =
+            (std::numeric_limits<std::int64_t>::max)() / 1000000LL;
+        constexpr std::int64_t min_sec =
+            (std::numeric_limits<std::int64_t>::min)() / 1000000LL;
+        if (sec > max_sec || sec < min_sec) {
+          return make_error(errc::type_conversion_failed,
+                            "DuckDB TIMESTAMP_S value overflows microseconds",
+                            0, {}, {}, dialect_kind::duckdb);
+        }
+        return format_duckdb_timestamp(duckdb_timestamp{sec * 1000000LL});
+      }
+      case DUCKDB_TYPE_TIMESTAMP_MS: {
+        const auto ms = chunk_col_data<std::int64_t>(cm.data)[row_];
+        constexpr std::int64_t max_ms =
+            (std::numeric_limits<std::int64_t>::max)() / 1000LL;
+        constexpr std::int64_t min_ms =
+            (std::numeric_limits<std::int64_t>::min)() / 1000LL;
+        if (ms > max_ms || ms < min_ms) {
+          return make_error(errc::type_conversion_failed,
+                            "DuckDB TIMESTAMP_MS value overflows microseconds",
+                            0, {}, {}, dialect_kind::duckdb);
+        }
+        return format_duckdb_timestamp(duckdb_timestamp{ms * 1000LL});
+      }
       case DUCKDB_TYPE_TIMESTAMP_NS: {
         const auto ns = chunk_col_data<std::int64_t>(cm.data)[row_];
         const auto us = (ns >= 0) ? (ns / 1000LL) : ((ns - 999LL) / 1000LL);

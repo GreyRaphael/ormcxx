@@ -1,10 +1,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -30,6 +33,11 @@ struct Ledger {
   std::int64_t id{};
   std::int64_t account_id{};
   std::int64_t amount{};
+};
+
+struct ChronoMetric {
+  std::int64_t id{};
+  std::chrono::sys_time<std::chrono::microseconds> recorded_at{};
 };
 
 }  // namespace pg_entities
@@ -59,6 +67,16 @@ struct refl::meta_config<pg_entities::Ledger> {
                                             ormcxx::auto_increment),
       refl::field<&pg_entities::Ledger::account_id>(ormcxx::not_null),
       refl::field<&pg_entities::Ledger::amount>(ormcxx::not_null),
+  };
+};
+
+template <>
+struct refl::meta_config<pg_entities::ChronoMetric> {
+  static constexpr std::string_view name = "ormcxx_test_metrics";
+  static constexpr auto fields = std::tuple{
+      refl::field<&pg_entities::ChronoMetric::id>(ormcxx::primary_key,
+                                                  ormcxx::auto_increment),
+      refl::field<&pg_entities::ChronoMetric::recorded_at>(ormcxx::not_null),
   };
 };
 
@@ -125,6 +143,7 @@ TEST_CASE("postgresql end-to-end integration") {
   using ormcxx::col;
   using ormcxx::set;
   using pg_entities::Account;
+  using pg_entities::ChronoMetric;
   using pg_entities::Ledger;
   using pg_entities::Role;
 
@@ -133,10 +152,12 @@ TEST_CASE("postgresql end-to-end integration") {
   auto& db = *db_res;
   ORMCXX_REQUIRE_OK(db.ping());
 
+  ORMCXX_REQUIRE_OK(db.drop_table<ChronoMetric>());
   ORMCXX_REQUIRE_OK(db.drop_table<Ledger>());
   ORMCXX_REQUIRE_OK(db.drop_table<Account>());
   ORMCXX_REQUIRE_OK(db.create_table<Account>());
   ORMCXX_REQUIRE_OK(db.create_table<Ledger>());
+  ORMCXX_REQUIRE_OK(db.create_table<ChronoMetric>());
 
   const ormcxx::blob sample_blob{std::byte{0x00}, std::byte{0x7F},
                                  std::byte{0xFF}};
@@ -234,14 +255,70 @@ TEST_CASE("postgresql end-to-end integration") {
 
   ORMCXX_REQUIRE_OK(db.erase<Ledger>(1));
 
+  // Embedded NUL in string parameter is rejected cleanly
+  auto nul_res = db.execute("SELECT $1::text", std::string("a\0b", 3));
+  CHECK(!nul_res.has_value());
+  CHECK(nul_res.error().code == ormcxx::errc::bind_failed);
+
+  // Duplicate unique violation
+  auto dup_res = db.insert(
+      Account{0, "alice", std::nullopt, true, Role::User, "1.00", {}, "2026-12-06"});
+  CHECK(!dup_res.has_value());
+  CHECK(dup_res.error().is_unique_violation());
+
+  // Microsecond chrono roundtrip
+  using namespace std::chrono;
+  const sys_time<microseconds> ts_us =
+      sys_days{2026y / December / 7d} + 9h + 8min + 7s + 654321us;
+  auto mid = db.insert_id(ChronoMetric{0, ts_us});
+  ORMCXX_REQUIRE_OK(mid);
+  auto m_row = db.find<ChronoMetric>(*mid);
+  ORMCXX_REQUIRE_OK(m_row);
+  REQUIRE(m_row->has_value());
+  CHECK((*m_row)->recorded_at == ts_us);
+
+  // Prepared statement destroyed inside active tx is deferred and deallocated
+  // once the transaction commits
+  ORMCXX_REQUIRE_OK(db.transaction([&](auto& tx) -> ormcxx::result<void> {
+    auto pq =
+        tx.prepare(tx.from<Account>().where(col<&Account::id> == arg<std::int64_t>));
+    ORMCXX_REQUIRE_OK(pq);
+    auto r = pq->one(*id1);
+    ORMCXX_REQUIRE_OK(r);
+    REQUIRE(r->has_value());
+    return {};
+  }));
+  ORMCXX_REQUIRE_OK(db.ping());
+
   ormcxx::connection_pool<ormcxx::postgresql> pool(
       ormcxx::pool_options{.min_size = 1, .max_size = 2}, *opts);
   ORMCXX_REQUIRE_OK(pool.init());
-  auto conn = pool.acquire();
-  INFO((conn ? "" : conn.error().describe()));
-  REQUIRE(conn.has_value());
-  CHECK((*conn)->from<Account>().count().value() == 2);
+  {
+    auto conn = pool.acquire();
+    INFO((conn ? "" : conn.error().describe()));
+    REQUIRE(conn.has_value());
+    CHECK((*conn)->from<Account>().count().value() == 2);
+  }
 
+  std::atomic<int> pool_errs{0};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 4; ++i) {
+    workers.emplace_back([&]() {
+      for (int k = 0; k < 5; ++k) {
+        auto c = pool.acquire();
+        if (!c || !(*c)->query_one<int>("SELECT 1")) {
+          pool_errs.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  CHECK(pool_errs.load() == 0);
+  CHECK(pool.size() <= 2);
+
+  ORMCXX_REQUIRE_OK(db.drop_table<ChronoMetric>());
   ORMCXX_REQUIRE_OK(db.drop_table<Ledger>());
   ORMCXX_REQUIRE_OK(db.drop_table<Account>());
 }

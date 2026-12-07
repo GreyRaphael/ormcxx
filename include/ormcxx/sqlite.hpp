@@ -362,13 +362,17 @@ class sqlite {
       (void)sqlite3_busy_timeout(db_, opts.busy_timeout_ms);
     }
     if (opts.foreign_keys) {
-      if (auto r = exec_simple("PRAGMA foreign_keys = ON"); !r) {
+      if (auto r = exec_simple("PRAGMA foreign_keys = ON",
+                               errc::connection_failed);
+          !r) {
         close();
         return r;
       }
     }
     if (opts.wal_mode && !opts.read_only) {
-      if (auto r = exec_simple("PRAGMA journal_mode = WAL"); !r) {
+      if (auto r = exec_simple("PRAGMA journal_mode = WAL",
+                               errc::connection_failed);
+          !r) {
         close();
         return r;
       }
@@ -376,7 +380,7 @@ class sqlite {
     if (!opts.synchronous.empty() && !opts.read_only) {
       const std::string pragma =
           "PRAGMA synchronous = " + opts.synchronous;
-      if (auto r = exec_simple(pragma.c_str()); !r) {
+      if (auto r = exec_simple(pragma.c_str(), errc::connection_failed); !r) {
         close();
         return r;
       }
@@ -549,9 +553,11 @@ class sqlite {
                       std::string(sql), {}, dialect_kind::sqlite);
   }
 
-  [[nodiscard]] result<void> exec_simple(const char* sql) {
+  [[nodiscard]] result<void> exec_simple(
+      const char* sql, errc err_code = errc::transaction_failed) {
     if (!db_) {
-      return make_error(errc::not_connected, "sqlite connection is not open");
+      return make_error(errc::not_connected, "sqlite connection is not open",
+                        0, {}, {}, dialect_kind::sqlite);
     }
     char* errmsg = nullptr;
     const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &errmsg);
@@ -560,10 +566,18 @@ class sqlite {
       if (errmsg) {
         sqlite3_free(errmsg);
       }
-      return make_error(errc::transaction_failed, std::move(msg), rc, sql, {},
+      return make_error(err_code, std::move(msg), rc, sql, {},
                         dialect_kind::sqlite);
     }
     return {};
+  }
+
+  [[nodiscard]] static std::int64_t total_changes_count(sqlite3* db) noexcept {
+#if defined(SQLITE_VERSION_NUMBER) && SQLITE_VERSION_NUMBER >= 3037000
+    return static_cast<std::int64_t>(sqlite3_total_changes64(db));
+#else
+    return static_cast<std::int64_t>(sqlite3_total_changes(db));
+#endif
   }
 
   [[nodiscard]] static result<sqlite3_stmt*> prepare_stmt(sqlite3* db,
@@ -592,7 +606,7 @@ class sqlite {
     if (!bind_res) {
       return unexpected<error>(std::move(bind_res).error());
     }
-    const int before = sqlite3_total_changes(db);
+    const std::int64_t before = total_changes_count(db);
     int rc = SQLITE_OK;
     do {
       rc = sqlite3_step(stmt);
@@ -600,7 +614,7 @@ class sqlite {
     if (rc != SQLITE_DONE) {
       return make_sqlite_error(db, errc::execute_failed, rc, sql);
     }
-    const int after = sqlite3_total_changes(db);
+    const std::int64_t after = total_changes_count(db);
     return static_cast<std::uint64_t>(after >= before ? after - before : 0);
   }
 
@@ -657,14 +671,18 @@ class sqlite {
         return make_sqlite_error(db_, errc::prepare_failed, rc, sql);
       }
       if (!stmt) {
-        break;
+        if (!tail || tail == cursor) {
+          break;
+        }
+        cursor = tail;
+        continue;
       }
       if (sqlite3_bind_parameter_count(stmt) != 0) {
         return make_error(errc::bind_failed,
                           "SQL contains unbound parameter placeholders", 0,
                           std::string(sql));
       }
-      const int before = sqlite3_total_changes(db_);
+      const std::int64_t before = total_changes_count(db_);
       int step_rc = SQLITE_OK;
       do {
         step_rc = sqlite3_step(stmt);
@@ -672,7 +690,7 @@ class sqlite {
       if (step_rc != SQLITE_DONE) {
         return make_sqlite_error(db_, errc::execute_failed, step_rc, sql);
       }
-      const int after = sqlite3_total_changes(db_);
+      const std::int64_t after = total_changes_count(db_);
       total_changes +=
           static_cast<std::uint64_t>(after >= before ? after - before : 0);
       cursor = tail ? tail : end;

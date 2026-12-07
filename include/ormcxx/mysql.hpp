@@ -249,6 +249,8 @@ struct mysql_options {
   std::string ssl_cert{};
   std::string ssl_key{};
   bool streaming_fetch{false};
+  std::string ssl_mode{};
+  bool found_rows{false};
 };
 
 class mysql {
@@ -451,13 +453,93 @@ class mysql {
       return make_conn_error(raw, errc::connection_failed, {});
     }
 
+    unsigned long client_flags = 0;
+#ifdef CLIENT_FOUND_ROWS
+    if (opts.found_rows) {
+      client_flags |= CLIENT_FOUND_ROWS;
+    }
+#endif
+    if (!opts.ssl_mode.empty()) {
+#if defined(MYSQL_VERSION_ID) && MYSQL_VERSION_ID >= 50711 && \
+    !defined(MARIADB_VERSION_ID)
+      unsigned int mode = 0;
+      if (opts.ssl_mode == "DISABLED") {
+        mode = SSL_MODE_DISABLED;
+      }
+      else if (opts.ssl_mode == "PREFERRED") {
+        mode = SSL_MODE_PREFERRED;
+      }
+      else if (opts.ssl_mode == "REQUIRED") {
+        mode = SSL_MODE_REQUIRED;
+      }
+      else if (opts.ssl_mode == "VERIFY_CA") {
+        mode = SSL_MODE_VERIFY_CA;
+      }
+      else if (opts.ssl_mode == "VERIFY_IDENTITY") {
+        mode = SSL_MODE_VERIFY_IDENTITY;
+      }
+      else {
+        return make_error(
+            errc::invalid_argument,
+            "invalid mysql ssl_mode (expected DISABLED, PREFERRED, REQUIRED, "
+            "VERIFY_CA, or VERIFY_IDENTITY)",
+            0, {}, {}, dialect_kind::mysql);
+      }
+      if (::mysql_options(raw, MYSQL_OPT_SSL_MODE, &mode) != 0) {
+        return make_conn_error(raw, errc::connection_failed, {});
+      }
+#elif defined(MARIADB_VERSION_ID)
+      if (opts.ssl_mode == "DISABLED") {
+        char verify = 0;
+        if (::mysql_options(raw, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify) !=
+            0) {
+          return make_conn_error(raw, errc::connection_failed, {});
+        }
+      }
+      else if (opts.ssl_mode == "PREFERRED") {
+      }
+      else if (opts.ssl_mode == "REQUIRED") {
+#  ifdef CLIENT_SSL
+        client_flags |= CLIENT_SSL;
+#  else
+        return make_error(errc::unsupported,
+                          "MariaDB client lacks CLIENT_SSL for REQUIRED mode",
+                          0, {}, {}, dialect_kind::mysql);
+#  endif
+      }
+      else if (opts.ssl_mode == "VERIFY_CA" ||
+               opts.ssl_mode == "VERIFY_IDENTITY") {
+#  ifdef CLIENT_SSL
+        client_flags |= CLIENT_SSL;
+#  endif
+        char verify = 1;
+        if (::mysql_options(raw, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify) !=
+            0) {
+          return make_conn_error(raw, errc::connection_failed, {});
+        }
+      }
+      else {
+        return make_error(
+            errc::invalid_argument,
+            "invalid mysql ssl_mode (expected DISABLED, PREFERRED, REQUIRED, "
+            "VERIFY_CA, or VERIFY_IDENTITY)",
+            0, {}, {}, dialect_kind::mysql);
+      }
+#else
+      return make_error(errc::unsupported,
+                        "mysql ssl_mode requires MySQL 5.7.11+ or MariaDB", 0,
+                        {}, {}, dialect_kind::mysql);
+#endif
+    }
+
     const unsigned int port = opts.port == 0 ? 3306u : opts.port;
     const char* host = opts.host.empty() ? nullptr : opts.host.c_str();
     const char* user = opts.user.empty() ? nullptr : opts.user.c_str();
     const char* pwd = opts.password.empty() ? nullptr : opts.password.c_str();
     const char* db_name = opts.database.empty() ? nullptr : opts.database.c_str();
 
-    if (!mysql_real_connect(raw, host, user, pwd, db_name, port, nullptr, 0)) {
+    if (!mysql_real_connect(raw, host, user, pwd, db_name, port, nullptr,
+                            client_flags)) {
       return make_conn_error(raw, errc::connection_failed, {});
     }
 

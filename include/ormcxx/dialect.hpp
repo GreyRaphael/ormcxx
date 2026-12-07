@@ -367,7 +367,18 @@ template <typename FieldT>
     if (d == dialect_kind::sqlite) {
       return "TEXT";
     }
-    return (d == dialect_kind::mysql) ? "DATETIME" : "TIMESTAMP";
+    if (d == dialect_kind::mysql) {
+      if constexpr (std::same_as<
+                        U, std::chrono::sys_time<std::chrono::milliseconds>>) {
+        return "DATETIME(3)";
+      }
+      else if constexpr (std::same_as<
+                             U, std::chrono::sys_time<std::chrono::microseconds>>) {
+        return "DATETIME(6)";
+      }
+      return "DATETIME";
+    }
+    return "TIMESTAMP";
   }
   else if constexpr (std::same_as<U, timestamp>) {
     return (d == dialect_kind::sqlite) ? "TEXT" : "TIMESTAMP";

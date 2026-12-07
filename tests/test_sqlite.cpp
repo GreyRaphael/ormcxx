@@ -251,6 +251,17 @@ TEST_CASE("sqlite connection lifecycle and error handling") {
     auto dup = db.execute("INSERT INTO uniq_items(code) VALUES (?)", "k1");
     CHECK(!dup.has_value());
     CHECK(dup.error().is_unique_violation());
+
+    // Multi-statement unparameterized SQL with leading/empty semicolons executes
+    // all statements instead of stopping at the first empty statement.
+    auto multi_res = db.execute(
+        "; INSERT INTO uniq_items(code) VALUES ('m1'); ; "
+        "INSERT INTO uniq_items(code) VALUES ('m2'); ; ");
+    REQUIRE(multi_res.has_value());
+    CHECK(*multi_res == 2);
+    CHECK(db.query_one<std::int64_t>("SELECT COUNT(*) FROM uniq_items")
+              .value()
+              .value() == 3);
   }
 
   auto bad_sql = db.execute("SELECT * FROM missing_table");

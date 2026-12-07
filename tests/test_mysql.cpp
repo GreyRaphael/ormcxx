@@ -1,10 +1,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -30,6 +33,11 @@ struct Ledger {
   std::int64_t id{};
   std::int64_t account_id{};
   std::int64_t amount{};
+};
+
+struct ChronoMetric {
+  std::int64_t id{};
+  std::chrono::sys_time<std::chrono::microseconds> recorded_at{};
 };
 
 }  // namespace mysql_entities
@@ -59,6 +67,16 @@ struct refl::meta_config<mysql_entities::Ledger> {
                                                ormcxx::auto_increment),
       refl::field<&mysql_entities::Ledger::account_id>(ormcxx::not_null),
       refl::field<&mysql_entities::Ledger::amount>(ormcxx::not_null),
+  };
+};
+
+template <>
+struct refl::meta_config<mysql_entities::ChronoMetric> {
+  static constexpr std::string_view name = "ormcxx_test_metrics";
+  static constexpr auto fields = std::tuple{
+      refl::field<&mysql_entities::ChronoMetric::id>(ormcxx::primary_key,
+                                                     ormcxx::auto_increment),
+      refl::field<&mysql_entities::ChronoMetric::recorded_at>(ormcxx::not_null),
   };
 };
 
@@ -103,6 +121,10 @@ TEST_CASE("mysql compile-time concept conformance") {
   auto bad = ormcxx::mysql::open(
       {.host = "127.0.0.1", .database = "missing", .port = 1, .timeout_seconds = 1});
   CHECK(!bad.has_value());
+  auto bad_ssl = ormcxx::mysql::open(
+      {.host = "127.0.0.1", .database = "missing", .ssl_mode = "BOGUS"});
+  CHECK(!bad_ssl.has_value());
+  CHECK(bad_ssl.error().code == ormcxx::errc::invalid_argument);
 }
 
 #define ORMCXX_REQUIRE_OK(res_expr)                                          \
@@ -121,6 +143,7 @@ TEST_CASE("mysql end-to-end integration") {
   }
 
   using mysql_entities::Account;
+  using mysql_entities::ChronoMetric;
   using mysql_entities::Ledger;
   using mysql_entities::Role;
   using ormcxx::arg;
@@ -132,10 +155,12 @@ TEST_CASE("mysql end-to-end integration") {
   auto& db = *db_res;
   ORMCXX_REQUIRE_OK(db.ping());
 
+  ORMCXX_REQUIRE_OK(db.drop_table<ChronoMetric>());
   ORMCXX_REQUIRE_OK(db.drop_table<Ledger>());
   ORMCXX_REQUIRE_OK(db.drop_table<Account>());
   ORMCXX_REQUIRE_OK(db.create_table<Account>());
   ORMCXX_REQUIRE_OK(db.create_table<Ledger>());
+  ORMCXX_REQUIRE_OK(db.create_table<ChronoMetric>());
 
   auto id1 = db.insert_id(Account{0, "alice", "alice@ex.com", true, Role::Admin,
                                   "123.45",
@@ -199,14 +224,66 @@ TEST_CASE("mysql end-to-end integration") {
 
   ORMCXX_REQUIRE_OK(db.erase<Ledger>(1));
 
+  // Duplicate unique violation & microsecond DATETIME(6) roundtrip
+  auto dup_res = db.insert(
+      Account{0, "alice", std::nullopt, true, Role::User, "1.00", {}, "2026-12-06"});
+  CHECK(!dup_res.has_value());
+  CHECK(dup_res.error().is_unique_violation());
+
+  using namespace std::chrono;
+  const sys_time<microseconds> ts_us =
+      sys_days{2026y / December / 7d} + 9h + 8min + 7s + 654321us;
+  auto mid = db.insert_id(ChronoMetric{0, ts_us});
+  ORMCXX_REQUIRE_OK(mid);
+  auto m_row = db.find<ChronoMetric>(*mid);
+  ORMCXX_REQUIRE_OK(m_row);
+  REQUIRE(m_row->has_value());
+  CHECK((*m_row)->recorded_at == ts_us);
+
+  // >256 byte text truncation refetch & streaming_fetch mode
+  auto long_text = db.query_one<std::string>("SELECT REPEAT('m', 1024)");
+  ORMCXX_REQUIRE_OK(long_text);
+  REQUIRE(long_text->has_value());
+  CHECK(long_text->value() == std::string(1024, 'm'));
+
+  auto stream_opts = *opts;
+  stream_opts.streaming_fetch = true;
+  auto stream_db = ormcxx::mysql::open(stream_opts);
+  ORMCXX_REQUIRE_OK(stream_db);
+  auto stream_long = stream_db->query_one<std::string>("SELECT REPEAT('s', 1024)");
+  ORMCXX_REQUIRE_OK(stream_long);
+  REQUIRE(stream_long->has_value());
+  CHECK(stream_long->value() == std::string(1024, 's'));
+
   ormcxx::connection_pool<ormcxx::mysql> pool(
       ormcxx::pool_options{.min_size = 1, .max_size = 2}, *opts);
   ORMCXX_REQUIRE_OK(pool.init());
-  auto conn = pool.acquire();
-  INFO((conn ? "" : conn.error().describe()));
-  REQUIRE(conn.has_value());
-  CHECK((*conn)->from<Account>().count().value() == 2);
+  {
+    auto conn = pool.acquire();
+    INFO((conn ? "" : conn.error().describe()));
+    REQUIRE(conn.has_value());
+    CHECK((*conn)->from<Account>().count().value() == 2);
+  }
 
+  std::atomic<int> pool_errs{0};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 4; ++i) {
+    workers.emplace_back([&]() {
+      for (int k = 0; k < 5; ++k) {
+        auto c = pool.acquire();
+        if (!c || !(*c)->query_one<int>("SELECT 1")) {
+          pool_errs.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  CHECK(pool_errs.load() == 0);
+  CHECK(pool.size() <= 2);
+
+  ORMCXX_REQUIRE_OK(db.drop_table<ChronoMetric>());
   ORMCXX_REQUIRE_OK(db.drop_table<Ledger>());
   ORMCXX_REQUIRE_OK(db.drop_table<Account>());
 }

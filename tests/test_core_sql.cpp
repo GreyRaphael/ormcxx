@@ -1095,6 +1095,10 @@ TEST_CASE("result<T> alias and native C++20 chrono mapping") {
         "DATE");
   CHECK(ormcxx::sql_type_name<sys_seconds>(ormcxx::dialect_kind::mysql) ==
         "DATETIME");
+  CHECK(ormcxx::sql_type_name<sys_time<milliseconds>>(
+            ormcxx::dialect_kind::mysql) == "DATETIME(3)");
+  CHECK(ormcxx::sql_type_name<sys_time<microseconds>>(
+            ormcxx::dialect_kind::mysql) == "DATETIME(6)");
   CHECK(ormcxx::sql_type_name<sys_time<microseconds>>(
             ormcxx::dialect_kind::postgresql) == "TIMESTAMP");
 

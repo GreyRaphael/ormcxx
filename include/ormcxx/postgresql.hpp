@@ -152,6 +152,17 @@ class pg_row_reader {
   std::size_t col_count_{0};
 };
 
+struct pg_conn_holder {
+  PGconn* conn{nullptr};
+  std::vector<std::string> pending_deallocates{};
+
+  ~pg_conn_holder() {
+    if (conn) {
+      PQfinish(conn);
+    }
+  }
+};
+
 }  // namespace detail
 
 struct postgresql_options {
@@ -182,7 +193,7 @@ class postgresql {
     prepared_statement& operator=(const prepared_statement&) = delete;
 
     prepared_statement(prepared_statement&& other) noexcept
-        : conn_(std::exchange(other.conn_, nullptr)),
+        : holder_(std::move(other.holder_)),
           stmt_name_(std::move(other.stmt_name_)),
           sql_(std::move(other.sql_)),
           alive_(std::move(other.alive_)) {}
@@ -190,7 +201,7 @@ class postgresql {
     prepared_statement& operator=(prepared_statement&& other) noexcept {
       if (this != &other) {
         deallocate();
-        conn_ = std::exchange(other.conn_, nullptr);
+        holder_ = std::move(other.holder_);
         stmt_name_ = std::move(other.stmt_name_);
         sql_ = std::move(other.sql_);
         alive_ = std::move(other.alive_);
@@ -211,13 +222,14 @@ class postgresql {
       if (!bind_res) {
         return unexpected<error>(std::move(bind_res).error());
       }
+      PGconn* conn = holder_->conn;
       PGresult* res = PQexecPrepared(
-          conn_, stmt_name_.c_str(), static_cast<int>(params.size()),
+          conn, stmt_name_.c_str(), static_cast<int>(params.size()),
           params.empty() ? nullptr : bound.values.data(),
           params.empty() ? nullptr : bound.lengths.data(),
           params.empty() ? nullptr : bound.formats.data(), 0);
       result_guard guard{res};
-      return postgresql::check_command_tuples(conn_, res, errc::execute_failed,
+      return postgresql::check_command_tuples(conn, res, errc::execute_failed,
                                               sql_);
     }
 
@@ -233,49 +245,58 @@ class postgresql {
       if (!bind_res) {
         return bind_res;
       }
+      PGconn* conn = holder_->conn;
       if (PQsendQueryPrepared(
-              conn_, stmt_name_.c_str(), static_cast<int>(params.size()),
+              conn, stmt_name_.c_str(), static_cast<int>(params.size()),
               params.empty() ? nullptr : bound.values.data(),
               params.empty() ? nullptr : bound.lengths.data(),
               params.empty() ? nullptr : bound.formats.data(), 0) == 0) {
-        return postgresql::make_conn_error(conn_, errc::execute_failed, sql_);
+        return postgresql::make_conn_error(conn, errc::execute_failed, sql_);
       }
-      return postgresql::stream_result_rows(conn_, sql_,
+      return postgresql::stream_result_rows(conn, sql_,
                                             std::forward<RowCallback>(on_row));
     }
 
    private:
     friend class postgresql;
 
-    prepared_statement(PGconn* conn, std::string stmt_name, std::string sql,
+    prepared_statement(std::shared_ptr<detail::pg_conn_holder> holder,
+                       std::string stmt_name, std::string sql,
                        std::shared_ptr<bool> alive) noexcept
-        : conn_(conn),
+        : holder_(std::move(holder)),
           stmt_name_(std::move(stmt_name)),
           sql_(std::move(sql)),
           alive_(std::move(alive)) {}
 
     [[nodiscard]] bool is_usable() const noexcept {
-      return conn_ != nullptr && !stmt_name_.empty() && alive_ && *alive_;
+      return holder_ != nullptr && holder_->conn != nullptr &&
+             !stmt_name_.empty() && alive_ && *alive_;
     }
 
     void deallocate() noexcept {
-      if (is_usable() && PQtransactionStatus(conn_) == PQTRANS_IDLE) {
-        char cmd[64];
-        const int n = std::snprintf(cmd, sizeof(cmd), "DEALLOCATE %s",
-                                    stmt_name_.c_str());
-        if (n > 0 && static_cast<std::size_t>(n) < sizeof(cmd)) {
-          PGresult* res = PQexec(conn_, cmd);
-          if (res) {
-            PQclear(res);
+      if (is_usable()) {
+        PGconn* conn = holder_->conn;
+        if (PQtransactionStatus(conn) == PQTRANS_IDLE) {
+          postgresql::deallocate_stmt_name(conn, stmt_name_.c_str());
+        }
+        else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+          try {
+            holder_->pending_deallocates.push_back(std::move(stmt_name_));
           }
+          catch (...) {
+          }
+#else
+          holder_->pending_deallocates.push_back(std::move(stmt_name_));
+#endif
         }
       }
-      conn_ = nullptr;
+      holder_.reset();
       stmt_name_.clear();
       alive_.reset();
     }
 
-    PGconn* conn_{nullptr};
+    std::shared_ptr<detail::pg_conn_holder> holder_{};
     std::string stmt_name_{};
     std::string sql_{};
     std::shared_ptr<bool> alive_{};
@@ -294,13 +315,12 @@ class postgresql {
   postgresql& operator=(const postgresql&) = delete;
 
   postgresql(postgresql&& other) noexcept
-      : conn_(std::exchange(other.conn_, nullptr)),
-        alive_(std::move(other.alive_)) {}
+      : holder_(std::move(other.holder_)), alive_(std::move(other.alive_)) {}
 
   postgresql& operator=(postgresql&& other) noexcept {
     if (this != &other) {
       close();
-      conn_ = std::exchange(other.conn_, nullptr);
+      holder_ = std::move(other.holder_);
       alive_ = std::move(other.alive_);
     }
     return *this;
@@ -381,7 +401,10 @@ class postgresql {
                         dialect_kind::postgresql);
     }
 
-    conn_ = raw;
+    conn_guard guard{raw};
+    auto h = std::make_shared<detail::pg_conn_holder>();
+    h->conn = std::exchange(guard.conn, nullptr);
+    holder_ = std::move(h);
     alive_ = std::make_shared<bool>(true);
     return {};
   }
@@ -391,10 +414,7 @@ class postgresql {
       *alive_ = false;
       alive_.reset();
     }
-    if (conn_) {
-      PQfinish(conn_);
-      conn_ = nullptr;
-    }
+    holder_.reset();
   }
 
   void reset_prepared_epoch() {
@@ -402,26 +422,32 @@ class postgresql {
       *alive_ = false;
       alive_ = std::make_shared<bool>(true);
     }
+    flush_pending_deallocates();
   }
 
-  [[nodiscard]] bool is_open() const noexcept { return conn_ != nullptr; }
+  [[nodiscard]] bool is_open() const noexcept {
+    return holder_ != nullptr && holder_->conn != nullptr;
+  }
 
   [[nodiscard]] bool in_transaction() const noexcept {
-    return conn_ != nullptr && PQtransactionStatus(conn_) != PQTRANS_IDLE;
+    PGconn* conn = conn_handle();
+    return conn != nullptr && PQtransactionStatus(conn) != PQTRANS_IDLE;
   }
 
   [[nodiscard]] result<void> ping() {
-    if (!conn_) {
+    PGconn* conn = conn_handle();
+    if (!conn) {
       return make_error(errc::not_connected,
                         "postgresql connection is not open");
     }
-    if (PQstatus(conn_) != CONNECTION_OK) {
-      return make_conn_error(conn_, errc::backend_error, "SELECT 1");
+    if (PQstatus(conn) != CONNECTION_OK) {
+      return make_conn_error(conn, errc::backend_error, "SELECT 1");
     }
-    PGresult* res = PQexec(conn_, "SELECT 1");
+    flush_pending_deallocates();
+    PGresult* res = PQexec(conn, "SELECT 1");
     result_guard guard{res};
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
-      return make_result_error(conn_, res, errc::backend_error, "SELECT 1");
+      return make_result_error(conn, res, errc::backend_error, "SELECT 1");
     }
     return {};
   }
@@ -431,36 +457,39 @@ class postgresql {
   [[nodiscard]] result<void> rollback() { return exec_tx("ROLLBACK"); }
 
   [[nodiscard]] result<prepared_statement> prepare(std::string_view sql) {
-    if (!conn_) {
+    PGconn* conn = conn_handle();
+    if (!conn) {
       return make_error(errc::not_connected,
                         "postgresql connection is not open");
     }
+    flush_pending_deallocates();
     static std::atomic<std::uint64_t> counter{0};
     const std::uint64_t id = counter.fetch_add(1, std::memory_order_relaxed) + 1;
     std::string stmt_name =
         "ormcxx_ps_" + detail::format_number(id);
     const std::string sql_str(sql);
     PGresult* prep =
-        PQprepare(conn_, stmt_name.c_str(), sql_str.c_str(), 0, nullptr);
+        PQprepare(conn, stmt_name.c_str(), sql_str.c_str(), 0, nullptr);
     result_guard guard{prep};
     if (!prep || PQresultStatus(prep) != PGRES_COMMAND_OK) {
-      return make_result_error(conn_, prep, errc::prepare_failed, sql);
+      return make_result_error(conn, prep, errc::prepare_failed, sql);
     }
-    return prepared_statement(conn_, std::move(stmt_name), std::string(sql),
+    return prepared_statement(holder_, std::move(stmt_name), std::string(sql),
                               alive_);
   }
 
   [[nodiscard]] result<std::uint64_t> execute(
       std::string_view sql, std::span<const sql_value> params) {
-    if (!conn_) {
+    PGconn* conn = conn_handle();
+    if (!conn) {
       return make_error(errc::not_connected,
                         "postgresql connection is not open");
     }
     const std::string sql_str(sql);
     if (params.empty()) {
-      PGresult* res = PQexec(conn_, sql_str.c_str());
+      PGresult* res = PQexec(conn, sql_str.c_str());
       result_guard guard{res};
-      return check_command_tuples(conn_, res, errc::execute_failed, sql);
+      return check_command_tuples(conn, res, errc::execute_failed, sql);
     }
 
     prepared_params bound;
@@ -470,15 +499,16 @@ class postgresql {
     }
 
     PGresult* res = PQexecParams(
-        conn_, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
+        conn, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
         bound.values.data(), bound.lengths.data(), bound.formats.data(), 0);
     result_guard guard{res};
-    return check_command_tuples(conn_, res, errc::execute_failed, sql);
+    return check_command_tuples(conn, res, errc::execute_failed, sql);
   }
 
   [[nodiscard]] result<std::int64_t> execute_insert_id(
       std::string_view sql, std::span<const sql_value> params) {
-    if (!conn_) {
+    PGconn* conn = conn_handle();
+    if (!conn) {
       return make_error(errc::not_connected,
                         "postgresql connection is not open");
     }
@@ -490,13 +520,13 @@ class postgresql {
     }
 
     PGresult* res = PQexecParams(
-        conn_, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
+        conn, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
         params.empty() ? nullptr : bound.values.data(),
         params.empty() ? nullptr : bound.lengths.data(),
         params.empty() ? nullptr : bound.formats.data(), 0);
     result_guard guard{res};
     if (!res) {
-      return make_conn_error(conn_, errc::execute_failed, sql);
+      return make_conn_error(conn, errc::execute_failed, sql);
     }
 
     const ExecStatusType st = PQresultStatus(res);
@@ -504,7 +534,8 @@ class postgresql {
       if (PQntuples(res) <= 0 || PQnfields(res) <= 0 ||
           PQgetisnull(res, 0, 0) != 0) {
         return make_error(errc::fetch_failed,
-                          "PostgreSQL RETURNING returned no id", 0, sql_str);
+                          "PostgreSQL RETURNING returned no id", 0, sql_str,
+                          {}, dialect_kind::postgresql);
       }
       const char* ptr = PQgetvalue(res, 0, 0);
       const int len = PQgetlength(res, 0, 0);
@@ -512,20 +543,22 @@ class postgresql {
       auto [p, ec] = std::from_chars(ptr, ptr + len, id);
       if (ec != std::errc{} || p != ptr + len) {
         return make_error(errc::type_conversion_failed,
-                          "cannot parse PostgreSQL RETURNING id", 0, sql_str);
+                          "cannot parse PostgreSQL RETURNING id", 0, sql_str,
+                          {}, dialect_kind::postgresql);
       }
       return id;
     }
     if (st == PGRES_COMMAND_OK) {
       return std::int64_t{0};
     }
-    return make_result_error(conn_, res, errc::execute_failed, sql);
+    return make_result_error(conn, res, errc::execute_failed, sql);
   }
 
   [[nodiscard]] result<std::uint64_t> execute_batch(
       std::string_view sql,
       std::span<const std::vector<sql_value>> batch_params) {
-    if (!conn_) {
+    PGconn* conn = conn_handle();
+    if (!conn) {
       return make_error(errc::not_connected,
                         "postgresql connection is not open");
     }
@@ -534,7 +567,7 @@ class postgresql {
     }
 
     const std::string sql_str(sql);
-    const bool started_tx = (PQtransactionStatus(conn_) == PQTRANS_IDLE);
+    const bool started_tx = (PQtransactionStatus(conn) == PQTRANS_IDLE);
     if (started_tx) {
       auto br = begin();
       if (!br) {
@@ -542,10 +575,10 @@ class postgresql {
       }
     }
 
-    PGresult* prep = PQprepare(conn_, "", sql_str.c_str(), 0, nullptr);
+    PGresult* prep = PQprepare(conn, "", sql_str.c_str(), 0, nullptr);
     result_guard prep_guard{prep};
     if (!prep || PQresultStatus(prep) != PGRES_COMMAND_OK) {
-      auto err = make_result_error(conn_, prep, errc::prepare_failed, sql);
+      auto err = make_result_error(conn, prep, errc::prepare_failed, sql);
       if (started_tx) {
         (void)rollback();
       }
@@ -564,13 +597,13 @@ class postgresql {
       }
 
       PGresult* res = PQexecPrepared(
-          conn_, "", static_cast<int>(row_params.size()),
+          conn, "", static_cast<int>(row_params.size()),
           row_params.empty() ? nullptr : bound.values.data(),
           row_params.empty() ? nullptr : bound.lengths.data(),
           row_params.empty() ? nullptr : bound.formats.data(), 0);
       result_guard res_guard{res};
       auto cnt_res =
-          check_command_tuples(conn_, res, errc::execute_failed, sql);
+          check_command_tuples(conn, res, errc::execute_failed, sql);
       if (!cnt_res) {
         if (started_tx) {
           (void)rollback();
@@ -594,7 +627,8 @@ class postgresql {
   [[nodiscard]] result<void> query_rows(std::string_view sql,
                                         std::span<const sql_value> params,
                                         RowCallback&& on_row) {
-    if (!conn_) {
+    PGconn* conn = conn_handle();
+    if (!conn) {
       return make_error(errc::not_connected,
                         "postgresql connection is not open");
     }
@@ -606,16 +640,25 @@ class postgresql {
     }
 
     if (PQsendQueryParams(
-            conn_, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
+            conn, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
             params.empty() ? nullptr : bound.values.data(),
             params.empty() ? nullptr : bound.lengths.data(),
             params.empty() ? nullptr : bound.formats.data(), 0) == 0) {
-      return make_conn_error(conn_, errc::execute_failed, sql);
+      return make_conn_error(conn, errc::execute_failed, sql);
     }
-    return stream_result_rows(conn_, sql, std::forward<RowCallback>(on_row));
+    return stream_result_rows(conn, sql, std::forward<RowCallback>(on_row));
   }
 
  private:
+  struct conn_guard {
+    PGconn* conn{nullptr};
+    ~conn_guard() {
+      if (conn) {
+        PQfinish(conn);
+      }
+    }
+  };
+
   struct result_guard {
     PGresult* res{nullptr};
     ~result_guard() {
@@ -653,16 +696,49 @@ class postgresql {
                       dialect_kind::postgresql);
   }
 
+  [[nodiscard]] PGconn* conn_handle() const noexcept {
+    return holder_ ? holder_->conn : nullptr;
+  }
+
+  static void deallocate_stmt_name(PGconn* conn, const char* name) noexcept {
+    if (!conn || !name || name[0] == '\0') {
+      return;
+    }
+    char cmd[64];
+    const int n = std::snprintf(cmd, sizeof(cmd), "DEALLOCATE %s", name);
+    if (n > 0 && static_cast<std::size_t>(n) < sizeof(cmd)) {
+      PGresult* res = PQexec(conn, cmd);
+      if (res) {
+        PQclear(res);
+      }
+    }
+  }
+
+  void flush_pending_deallocates() noexcept {
+    if (!holder_ || !holder_->conn || holder_->pending_deallocates.empty()) {
+      return;
+    }
+    if (PQtransactionStatus(holder_->conn) != PQTRANS_IDLE) {
+      return;
+    }
+    for (const auto& name : holder_->pending_deallocates) {
+      deallocate_stmt_name(holder_->conn, name.c_str());
+    }
+    holder_->pending_deallocates.clear();
+  }
+
   [[nodiscard]] result<void> exec_tx(const char* sql) {
-    if (!conn_) {
+    PGconn* conn = conn_handle();
+    if (!conn) {
       return make_error(errc::not_connected,
                         "postgresql connection is not open");
     }
-    PGresult* res = PQexec(conn_, sql);
+    PGresult* res = PQexec(conn, sql);
     result_guard guard{res};
     if (!res || PQresultStatus(res) != PGRES_COMMAND_OK) {
-      return make_result_error(conn_, res, errc::transaction_failed, sql);
+      return make_result_error(conn, res, errc::transaction_failed, sql);
     }
+    flush_pending_deallocates();
     return {};
   }
 
@@ -789,6 +865,10 @@ class postgresql {
               out.values[i] = out.text_storage.back().c_str();
             }
             else if constexpr (std::same_as<V, std::string>) {
+              if (val.find('\0') != std::string::npos) {
+                err = true;
+                return;
+              }
               out.values[i] = val.c_str();
             }
             else if constexpr (std::same_as<V, blob>) {
@@ -810,14 +890,14 @@ class postgresql {
       if (err) {
         return make_error(errc::bind_failed,
                           "failed to encode PostgreSQL parameter", 0,
-                          std::string(sql));
+                          std::string(sql), {}, dialect_kind::postgresql);
       }
     }
 
     return {};
   }
 
-  PGconn* conn_{nullptr};
+  std::shared_ptr<detail::pg_conn_holder> holder_{};
   std::shared_ptr<bool> alive_{};
 };
 
