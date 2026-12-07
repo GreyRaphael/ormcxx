@@ -63,7 +63,7 @@ include(FetchContent)
 FetchContent_Declare(
   ormcxx
   GIT_REPOSITORY https://github.com/GreyRaphael/ormcxx.git
-  GIT_TAG v1.0.0
+  GIT_TAG v1.0.1
 )
 FetchContent_MakeAvailable(ormcxx)
 
