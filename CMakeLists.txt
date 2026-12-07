@@ -14,6 +14,7 @@ option(ORMCXX_ENABLE_POSTGRESQL "Enable PostgreSQL backend and tests"           
 option(ORMCXX_ENABLE_DUCKDB     "Enable DuckDB backend, tests, and examples"        OFF)
 option(ORMCXX_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedSanitizer"    OFF)
 option(ORMCXX_WERROR            "Treat compiler warnings as errors"                 OFF)
+option(ORMCXX_INSTALL           "Generate install target for ormcxx"                ${ORMCXX_IS_TOP_LEVEL})
 
 # ==============================================================================
 # Core Header-Only Library (ormcxx::ormcxx)
@@ -22,13 +23,48 @@ if(NOT TARGET refl::refl)
     add_subdirectory(third_party/refl)
 endif()
 
+include(GNUInstallDirs)
+
 add_library(ormcxx INTERFACE)
 add_library(ormcxx::ormcxx ALIAS ormcxx)
-target_include_directories(ormcxx INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(ormcxx INTERFACE refl::refl)
+target_include_directories(ormcxx INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_link_libraries(ormcxx INTERFACE $<BUILD_INTERFACE:refl::refl>)
 target_compile_features(ormcxx INTERFACE cxx_std_20)
 if(MSVC)
     target_compile_options(ormcxx INTERFACE $<$<CXX_COMPILER_ID:MSVC>:/Zc:__cplusplus;/utf-8;/bigobj>)
+endif()
+
+if(ORMCXX_INSTALL)
+    include(CMakePackageConfigHelpers)
+
+    install(TARGETS ormcxx EXPORT ormcxxTargets)
+    install(DIRECTORY include/ormcxx DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    install(DIRECTORY third_party/refl/include/refl DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    install(EXPORT ormcxxTargets
+        FILE ormcxxTargets.cmake
+        NAMESPACE ormcxx::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/ormcxx"
+    )
+
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ormcxxConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/ormcxxConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/ormcxx"
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/ormcxxConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion
+        ARCH_INDEPENDENT
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/ormcxxConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/ormcxxConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/ormcxx"
+    )
 endif()
 
 # ==============================================================================

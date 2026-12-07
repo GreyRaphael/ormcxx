@@ -836,17 +836,22 @@ class expected : private detail::expected_move_assign_base<T, E> {
       if constexpr (std::is_nothrow_move_constructible_v<E>) {
         E tmp_err(std::move(this->err_));
         std::destroy_at(std::addressof(this->err_));
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        try {
+        if constexpr (std::is_nothrow_move_constructible_v<T> ||
+                      !detail::exceptions_enabled_v) {
           std::construct_at(std::addressof(this->val_), std::move(other.val_));
         }
-        catch (...) {
-          std::construct_at(std::addressof(this->err_), std::move(tmp_err));
-          throw;
-        }
-#else
-        std::construct_at(std::addressof(this->val_), std::move(other.val_));
+        else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+          try {
+            std::construct_at(std::addressof(this->val_),
+                              std::move(other.val_));
+          }
+          catch (...) {
+            std::construct_at(std::addressof(this->err_), std::move(tmp_err));
+            throw;
+          }
 #endif
+        }
         this->has_val_ = true;
         std::destroy_at(std::addressof(other.val_));
         std::construct_at(std::addressof(other.err_), std::move(tmp_err));
@@ -855,17 +860,22 @@ class expected : private detail::expected_move_assign_base<T, E> {
       else {
         T tmp_val(std::move(other.val_));
         std::destroy_at(std::addressof(other.val_));
-#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
-        try {
+        if constexpr (std::is_nothrow_move_constructible_v<E> ||
+                      !detail::exceptions_enabled_v) {
           std::construct_at(std::addressof(other.err_), std::move(this->err_));
         }
-        catch (...) {
-          std::construct_at(std::addressof(other.val_), std::move(tmp_val));
-          throw;
-        }
-#else
-        std::construct_at(std::addressof(other.err_), std::move(this->err_));
+        else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+          try {
+            std::construct_at(std::addressof(other.err_),
+                              std::move(this->err_));
+          }
+          catch (...) {
+            std::construct_at(std::addressof(other.val_), std::move(tmp_val));
+            throw;
+          }
 #endif
+        }
         other.has_val_ = false;
         std::destroy_at(std::addressof(this->err_));
         std::construct_at(std::addressof(this->val_), std::move(tmp_val));

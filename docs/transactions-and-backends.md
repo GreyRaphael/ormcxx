@@ -48,7 +48,7 @@ if (tx_res) {
 }
 ```
 
-`commit()` 或 `rollback()` 之后，`tx.is_active()` 变为 `false`，继续对同一 `tx` 调用执行方法会安全返回 `errc::not_connected`。
+`commit()` 或 `rollback()` 之后，`tx.is_active()` 变为 `false`，继续对同一 `tx` 调用执行方法会安全返回 `errc::not_connected`。同一连接同一时刻不允许重入开启多个活跃 `tx`（会返回 `errc::transaction_failed`）；即使外层 `db` 被 `std::move` 或提前销毁，已有 `tx` 内部通过弱引用状态安全检查连接存活，不会产生悬空指针访问。
 
 ### 统一执行器 `ormcxx::executor`
 
@@ -90,8 +90,11 @@ if (auto conn = pool.acquire()) {
 ```
 
 - 当连接池耗尽且超过 `acquire_timeout` 时，`acquire()` 返回 `errc::pool_exhausted`。
+- 内部采用预分配 **LIFO** 策略复用热连接，使冷连接能够按 `max_idle_time` 自然过期淘汰；所有连接创建、心跳探活与销毁均在互斥锁外执行，避免阻塞其他线程。
+- 归还 `pooled_connection` 时会自动检测并回滚未提交事务；若存在外部泄漏的活跃 `tx` 句柄或回滚失败，会直接丢弃该脏连接并计入 `pool.stats().dirty_discards`，杜绝污染后续请求。
+- 可通过 `pool.stats()` 获取 `total_connections`、`idle_connections`、`leased_connections`、`acquire_timeouts`、`validation_failures`、`dirty_discards` 实时指标。
 - 若业务持有的 `pooled_connection` 比 `connection_pool` 对象寿命更长，归还时会自动识别并安全释放连接本身，无悬空访问。
-- 多线程高频写 SQLite 文件库时，推荐在 `sqlite::options` 中设置 `.wal_mode = true` 与合适的 `.busy_timeout_ms`。
+- 多线程高频写 SQLite 文件库时，推荐在 `sqlite::options` 中设置 `.wal_mode = true`、`.synchronous = "NORMAL"` 与合适的 `.busy_timeout_ms`。
 
 ---
 
@@ -109,6 +112,7 @@ auto db3 = ormcxx::sqlite::open(ormcxx::sqlite::options{
     .busy_timeout_ms = 5000,
     .foreign_keys = true,
     .wal_mode = true,
+    .synchronous = "NORMAL",  // 可选: OFF / NORMAL / FULL / EXTRA
 });
 ```
 
@@ -128,7 +132,7 @@ auto db3 = ormcxx::duckdb::open(ormcxx::duckdb::options{
 auto db_shared = ormcxx::duckdb::open_shared(*db1);
 ```
 
-- 对相同非内存文件路经的默认打开会复用进程级弱引用注册表中的单份 `duckdb_database` 实例，符合 DuckDB 单文件单实例并发访问约束。
+- 对相同规范化文件路径与配置组合的打开会复用进程级注册表中的单份 `duckdb_database` 实例，即使搭配 `threads`、`memory_limit`、`read_only` 等选项与 `connection_pool<duckdb>` 也能安全并发连接而不会触发文件锁冲突。
 
 ### MySQL / MariaDB（`ormcxx/mysql.hpp`）
 
@@ -142,10 +146,17 @@ auto db = ormcxx::mysql::open(ormcxx::mysql::options{
     .timeout_seconds = 5,
     .charset = "utf8mb4",
     .max_result_buffer_size = 16u * 1024u * 1024u,
+    .read_timeout_seconds = 30,
+    .write_timeout_seconds = 30,
+    .ssl_ca = "",
+    .ssl_cert = "",
+    .ssl_key = "",
+    .streaming_fetch = false,
 });
 ```
 
 - 变长列（`TEXT` / `BLOB`）在缓冲区不足时会自动按 `max_result_buffer_size` 上限精确二次拉取，超过上限时安全返回 `errc::buffer_limit_exceeded`。
+- 内置线程安全库初始化、读写超时、TLS 证书配置与多结果集排空防护，可选开启 `.streaming_fetch = true` 实现预处理行流式读取。
 
 ### PostgreSQL（`ormcxx/postgresql.hpp`）
 
@@ -158,7 +169,28 @@ auto db = ormcxx::postgresql::open(ormcxx::postgresql::options{
     .port = 5432,
     .timeout_seconds = 5,
     .sslmode = "prefer",
+    .sslrootcert = "",
+    .sslcert = "",
+    .sslkey = "",
+    .application_name = "my_service",
+    .statement_timeout_ms = 5000,
+    .keepalives_idle = 30,
 });
 ```
 
-- 客户端编码固定协商为 `UTF8`，`prepare()` 在服务端注册命名预处理语句并在析构且连接仍存活时自动执行 `DEALLOCATE`。
+- 客户端编码固定协商为 `UTF8`，支持 TLS 证书、`application_name`、`statement_timeout_ms` 与 TCP Keepalive，错误对象自动填充 `PG_DIAG_SQLSTATE`。
+- 查询默认通过 `PQsetSingleRowMode` 逐行流式读取；`prepare()` 在服务端注册命名预处理语句并在析构且连接空闲存活时自动执行 `DEALLOCATE`。
+
+---
+
+## 4. SQL 可观测性 Hook
+
+可在连接会话上挂载 `ormcxx::query_observer` 记录 SQL、绑定参数个数、耗时与结果状态码（覆盖该会话及派生的 `tx<Backend>`；未设置时零计时开销）：
+
+```cpp
+db.set_query_observer([](const ormcxx::query_event& ev) {
+  // ev.sql, ev.param_count, ev.duration, ev.error_code
+});
+// ... 执行 CRUD / DSL / 事务 ...
+db.clear_query_observer();
+```

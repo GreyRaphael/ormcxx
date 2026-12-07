@@ -16,8 +16,8 @@
   - 全部操作返回 `ormcxx::result<T>`（即 `ormcxx::expected<T, ormcxx::error>`，兼容 `-fno-exceptions`），并适配 `refl::expected_void_like` 短路协议。
   - 原生映射 C++20 `<chrono>` 类型：`year_month_day`、`sys_days`、`sys_seconds`、`sys_time<milliseconds>` 与 `sys_time<microseconds>`。
 - **安全与跨平台**：
-  - 无 `static` 连接级错误状态竞争，杜绝空指针解引用、越界拷贝与非安全数值解析（全量使用 `<charconv>`），通过 ASan + UBSan 严格验证。
-  - 内置实例级 RAII 线程安全连接池 `ormcxx::connection_pool<Backend>`（直接使用各后端专属 `Backend::options`）。
+  - 无 `static` 连接级错误状态竞争，杜绝空指针解引用、`tx` 悬空访问、越界拷贝与非安全数值解析（全量使用 `<charconv>`），通过 ASan + UBSan 严格验证；支持 `error::sqlstate` 与 `is_unique_violation()` / `is_serialization_or_deadlock()` / `is_connection_error()` 语义判定。
+  - 内置实例级 RAII 线程安全连接池 `ormcxx::connection_pool<Backend>`（LIFO 淘汰、脏事务隔离回滚、锁外探活销毁、`pool_stats` 观测），并支持 `db.set_query_observer(...)` SQL 耗时观测 Hook。
 
 ## 编译器基线
 
@@ -283,4 +283,11 @@ FetchContent_MakeAvailable(ormcxx)
 target_link_libraries(your_app PRIVATE ormcxx::sqlite)
 ```
 
-作为子项目引入时，`ORMCXX_BUILD_TESTS`、`ORMCXX_BUILD_EXAMPLES` 与 `ORMCXX_ENABLE_SQLITE3` 自动默认为 `OFF`；也可以直接从 [GitHub Releases](https://github.com/GreyRaphael/ormcxx/releases) 下载 `ormcxx-v0.3.0-headers.tar.gz` / `.zip`（解压即得 `third_party/ormcxx/`、`third_party/refl/`、`README.md` 与 `LICENSE`），将 `third_party` 加入头文件搜索路径（`-Ithird_party`）并按需链接数据库驱动（如 `-lsqlite3`、`-lduckdb`）即可零 CMake 引入。
+作为子项目引入时，`ORMCXX_BUILD_TESTS`、`ORMCXX_BUILD_EXAMPLES` 与 `ORMCXX_ENABLE_SQLITE3` 自动默认为 `OFF`；也可以安装到本地前缀供 `find_package(ormcxx)` 使用：
+
+```bash
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --install build
+```
+
+或直接从 [GitHub Releases](https://github.com/GreyRaphael/ormcxx/releases) 下载 `ormcxx-v0.3.0-headers.tar.gz` / `.zip`（解压即得 `third_party/ormcxx/`、`third_party/refl/`、`README.md` 与 `LICENSE`），将 `third_party` 加入头文件搜索路径（`-Ithird_party`）并按需链接数据库驱动（如 `-lsqlite3`、`-lduckdb`）即可零 CMake 引入。

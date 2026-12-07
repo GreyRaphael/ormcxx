@@ -1210,4 +1210,47 @@ TEST_CASE("sqlite tx handles, executor concept, prepare, and lifetime safety") {
     CHECK(!res.has_value());
     CHECK(res.error().code == ormcxx::errc::buffer_limit_exceeded);
   }
+
+  // SQL observability hook receives events for db & tx and stops after clear
+  {
+    auto odb_res = ormcxx::sqlite::open();
+    REQUIRE(odb_res.has_value());
+    auto& odb = *odb_res;
+    REQUIRE(odb.create_table<User>().has_value());
+
+    struct RecordedEvent {
+      std::string sql;
+      std::size_t param_count{0};
+      ormcxx::errc err{ormcxx::errc::ok};
+    };
+    std::vector<RecordedEvent> events;
+    odb.set_query_observer([&](const ormcxx::query_event& ev) {
+      events.push_back(
+          RecordedEvent{std::string(ev.sql), ev.param_count, ev.error_code});
+    });
+
+    REQUIRE(odb.insert(User{0, "obs_u", std::nullopt, 20, Status::Active})
+                .has_value());
+    REQUIRE(odb.from<User>().where(col<&User::name> == "obs_u").one().has_value());
+    auto bad_q = odb.execute("SELECT * FROM missing_obs_tbl");
+    CHECK(!bad_q.has_value());
+    REQUIRE(events.size() == 3);
+    CHECK(events[0].err == ormcxx::errc::ok);
+    CHECK(events[0].param_count == 4);
+    CHECK(events[1].err == ormcxx::errc::ok);
+    CHECK(events[1].param_count == 1);
+    CHECK(events[2].err == ormcxx::errc::prepare_failed);
+
+    // Events emitted inside tx<Backend> are also observed
+    REQUIRE(odb.transaction([&](auto& t) -> ormcxx::result<void> {
+                 return t.execute("DELETE FROM users WHERE name = ?", "obs_u")
+                     .transform([](std::uint64_t) {});
+               })
+                .has_value());
+    CHECK(events.size() == 4);
+
+    odb.clear_query_observer();
+    REQUIRE(odb.from<User>().count().has_value());
+    CHECK(events.size() == 4);
+  }
 }

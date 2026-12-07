@@ -80,11 +80,11 @@ auto cnt = db.from<User>().where(col<&User::age> >= 18).count();
 
 - **比较运算**：`==`、`!=`、`<`、`<=`、`>`、`>=`
 - **逻辑组合**：`&&`、`||`、`!`
-- **集合与区间**：`.in(range)`、`.between(low, high)`、`.like(pat)`、`.not_like(pat)`、`.is_null()`、`.is_not_null()`
+- **集合与区间**：`.in(range)`、`.not_in(range)`、`.between(low, high)`（支持字面量、`param` 与 `arg<T>`）、`.like(pat)`、`.not_like(pat)`、`.is_null()`、`.is_not_null()`
 - **连接**：`.inner_join<Order>(col<&User::id> == col<&Order::user_id>)`、`.left_join<...>(...)`、`.right_join<...>(...)`（`.join` 等价于 `.inner_join`）
 - **投影与聚合**：`ormcxx::select(col<&User::name>, ormcxx::count(), ormcxx::sum(col<&Order::amount>), ormcxx::avg(...), ormcxx::min(...), ormcxx::max(...), ormcxx::count_distinct(...))`
 - **分组排序**：`.group_by<&User::name>()`（或 `.group_by(col<&User::name>)`）、`.having(...)`、`.order_by<&T::f>(ormcxx::asc / ormcxx::desc)`、`.order_by<&T::a, &T::b>()`、`.order_by(col<&T::a>.desc(), col<&T::b>)`
-- **单列标量提取**：`.scalar()`（如 `db.select(ormcxx::count()).from<Order>().scalar()`）
+- **单列标量提取**：`.scalar_opt()`（返回 `result<std::optional<T>>`，清晰区分空结果集与 `0`/空串）与 `.scalar()`（如 `db.select(ormcxx::count()).from<Order>().scalar()`，均自动附加 `LIMIT 1`）
 
 ### 链式更新与删除
 
@@ -115,7 +115,10 @@ auto built = ormcxx::from<User>()
 
 ## 4. 流式行迭代 `.each(...)` 与 `query_each`
 
-避免大型结果集整表分配 `std::vector<RowT>`，直接逐行流式解码并回调：
+逐行解码并回调，避免在 C++ 侧构建整表 `std::vector<RowT>`：
+
+- **SQLite3 / DuckDB / PostgreSQL**：底层均采用逐行/分块原生流式读取（PostgreSQL 使用 `PQsetSingleRowMode` 并在提前停止时自动 `PQcancel` + 排空连接管道），返回 `false` 或错误会立即中止后续读取。
+- **MySQL**：默认使用 `mysql_stmt_store_result` 缓冲以兼容常规连接复用；如需大表低内存逐行拉取，可在 `mysql::options` 中设置 `.streaming_fetch = true`。
 
 ```cpp
 // 1. 返回 void：消费全部行
@@ -192,5 +195,6 @@ auto rows = db.query<std::tuple<std::int64_t, std::string>>(
 auto one = db.query_one<std::int64_t>("SELECT COUNT(*) FROM users");
 ```
 
-- 参数绑定统一使用 `?` 占位符即可：`execute` / `query` / `query_one` / `query_each` 会在目标方言为 PostgreSQL 或 DuckDB 时自动将非引号、非注释中的 `?` 重写为 `$1, $2, ...`。
+- 参数绑定统一使用 `?` 占位符即可：`execute` / `query` / `query_one` / `query_each` 会在目标方言为 PostgreSQL 或 DuckDB 时自动将非引号、非注释中的 `?` 重写为 `$1, $2, ...`（保留 PostgreSQL `jsonb` 操作符 `?|` / `?&` 与 `??` 字面量转义，并正确跳过嵌套 `/* /* ... */ */` 块注释）。
 - 也支持在 `std::tuple<EntityA, EntityB>` 中直接嵌套多个实体结构体解码 `JOIN` 原生 SQL。
+- 返回的 `ormcxx::error` 包含 `sqlstate` 字段（MySQL / PostgreSQL）以及语义化判定 helper：`err.is_unique_violation()`、`err.is_serialization_or_deadlock()`、`err.is_connection_error()`。

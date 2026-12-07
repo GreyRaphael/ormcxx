@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -497,6 +499,15 @@ template <typename T>
 concept query_row_type =
     entity_type<T> || sql_row_tuple<T> || sql_scalar<T>;
 
+struct query_event {
+  std::string_view sql{};
+  std::size_t param_count{0};
+  std::chrono::nanoseconds duration{0};
+  errc error_code{errc::ok};
+};
+
+using query_observer = std::function<void(const query_event&)>;
+
 template <db_backend Backend>
 class db;
 
@@ -509,6 +520,7 @@ template <db_backend Backend>
 struct db_state {
   Backend backend{};
   bool active_tx{false};
+  query_observer observer{};
 };
 
 template <typename Derived, db_backend Backend>
@@ -652,8 +664,9 @@ class executor_base {
     if (!b) {
       return unexpected<error>(std::move(b).error());
     }
-    auto res = (*b)->execute(
-        build_create_table_sql<T>(dialect_v, if_not_exists), {});
+    const auto sql = build_create_table_sql<T>(dialect_v, if_not_exists);
+    auto res = observe_call(*b, sql, 0,
+                            [&] { return (*b)->execute(sql, {}); });
     if (!res) {
       return unexpected<error>(std::move(res).error());
     }
@@ -666,8 +679,9 @@ class executor_base {
     if (!b) {
       return unexpected<error>(std::move(b).error());
     }
-    auto res =
-        (*b)->execute(build_drop_table_sql<T>(dialect_v, if_exists), {});
+    const auto sql = build_drop_table_sql<T>(dialect_v, if_exists);
+    auto res = observe_call(*b, sql, 0,
+                            [&] { return (*b)->execute(sql, {}); });
     if (!res) {
       return unexpected<error>(std::move(res).error());
     }
@@ -682,7 +696,8 @@ class executor_base {
     }
     const auto sql = build_insert_sql<T>(dialect_v, false);
     const auto params = extract_insert_params(obj);
-    return (*b)->execute(sql, params);
+    return observe_call(*b, sql, params.size(),
+                        [&] { return (*b)->execute(sql, params); });
   }
 
   template <entity_type T>
@@ -700,7 +715,9 @@ class executor_base {
     for (const auto& item : items) {
       batch.push_back(extract_insert_params(item));
     }
-    return (*b)->execute_batch(sql, batch);
+    return observe_call(
+        *b, sql, batch.size() * batch.front().size(),
+        [&] { return (*b)->execute_batch(sql, batch); });
   }
 
   template <entity_type T>
@@ -724,7 +741,8 @@ class executor_base {
     }
     const auto sql = build_insert_sql<T>(dialect_v, true);
     const auto params = extract_insert_params(obj);
-    return (*b)->execute_insert_id(sql, params);
+    return observe_call(*b, sql, params.size(),
+                        [&] { return (*b)->execute_insert_id(sql, params); });
   }
 
   template <entity_type T>
@@ -735,7 +753,8 @@ class executor_base {
     }
     const auto sql = build_upsert_sql<T>(dialect_v);
     const auto params = extract_upsert_params(obj, dialect_v);
-    return (*b)->execute(sql, params);
+    return observe_call(*b, sql, params.size(),
+                        [&] { return (*b)->execute(sql, params); });
   }
 
   template <entity_type T>
@@ -753,7 +772,9 @@ class executor_base {
     for (const auto& item : items) {
       batch.push_back(extract_upsert_params(item, dialect_v));
     }
-    return (*b)->execute_batch(sql, batch);
+    return observe_call(
+        *b, sql, batch.size() * batch.front().size(),
+        [&] { return (*b)->execute_batch(sql, batch); });
   }
 
   template <entity_type T>
@@ -769,7 +790,8 @@ class executor_base {
     }
     const auto sql = build_update_sql<T, Members...>(dialect_v);
     const auto params = extract_update_params<T, Members...>(obj);
-    return (*b)->execute(sql, params);
+    return observe_call(*b, sql, params.size(),
+                        [&] { return (*b)->execute(sql, params); });
   }
 
   template <auto... Members, entity_type T>
@@ -787,7 +809,9 @@ class executor_base {
     for (const auto& item : items) {
       batch.push_back(extract_update_params<T, Members...>(item));
     }
-    return (*b)->execute_batch(sql, batch);
+    return observe_call(
+        *b, sql, batch.size() * batch.front().size(),
+        [&] { return (*b)->execute_batch(sql, batch); });
   }
 
   template <auto... Members, entity_type T>
@@ -808,7 +832,8 @@ class executor_base {
     }
     const auto sql = build_remove_by_pk_sql<T>(dialect_v);
     const auto params = extract_pk_params(obj);
-    return (*b)->execute(sql, params);
+    return observe_call(*b, sql, params.size(),
+                        [&] { return (*b)->execute(sql, params); });
   }
 
   template <entity_type T>
@@ -826,7 +851,9 @@ class executor_base {
     for (const auto& item : items) {
       batch.push_back(extract_pk_params(item));
     }
-    return (*b)->execute_batch(sql, batch);
+    return observe_call(
+        *b, sql, batch.size() * batch.front().size(),
+        [&] { return (*b)->execute_batch(sql, batch); });
   }
 
   template <entity_type T>
@@ -875,7 +902,8 @@ class executor_base {
     std::vector<sql_value> params;
     params.reserve(sizeof...(PkArgs));
     (params.push_back(to_sql_value(pks)), ...);
-    return (*b)->execute(sql, params);
+    return observe_call(*b, sql, params.size(),
+                        [&] { return (*b)->execute(sql, params); });
   }
 
   template <entity_type T, sql_bind_value... PkArgs, auto... Members>
@@ -906,7 +934,8 @@ class executor_base {
           (params.push_back(to_sql_value(pk_elems)), ...);
         },
         pks);
-    return (*b)->execute(sql, params);
+    return observe_call(*b, sql, params.size(),
+                        [&] { return (*b)->execute(sql, params); });
   }
 
   template <entity_type T, sql_bind_value PkArg, auto... Members>
@@ -944,7 +973,9 @@ class executor_base {
     return invoke_with_sql_params<dialect_v>(
         sql,
         [&](std::string_view final_sql, std::span<const sql_value> params) {
-          return (*b)->execute(final_sql, params);
+          return observe_call(*b, final_sql, params.size(), [&] {
+            return (*b)->execute(final_sql, params);
+          });
         },
         args...);
   }
@@ -1058,13 +1089,34 @@ class executor_base {
     [[nodiscard]] Backend* get() const noexcept { return &state->backend; }
   };
 
+  template <typename Fn>
+  static auto observe_call(const backend_access& access, std::string_view sql,
+                           std::size_t param_count, Fn&& fn) {
+    const auto& obs = access.state->observer;
+    if (!obs) {
+      return std::invoke(std::forward<Fn>(fn));
+    }
+    const auto start = std::chrono::steady_clock::now();
+    auto res = std::invoke(std::forward<Fn>(fn));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start);
+    obs(query_event{
+        sql,
+        param_count,
+        elapsed,
+        res ? errc::ok : res.error().code,
+    });
+    return res;
+  }
+
   [[nodiscard]] result<std::uint64_t> execute_built(
       std::string_view sql, std::span<const sql_value> params) {
     auto b = active_backend();
     if (!b) {
       return unexpected<error>(std::move(b).error());
     }
-    return (*b)->execute(sql, params);
+    return observe_call(*b, sql, params.size(),
+                        [&] { return (*b)->execute(sql, params); });
   }
 
   template <query_row_type RowT>
@@ -1075,16 +1127,18 @@ class executor_base {
       return unexpected<error>(std::move(b).error());
     }
     std::vector<RowT> rows;
-    auto res = (*b)->query_rows(
-        sql, params, [&](const auto& reader) -> result<void> {
-          RowT row{};
-          auto dr = decode_row(reader, row);
-          if (!dr) {
-            return dr;
-          }
-          rows.push_back(std::move(row));
-          return {};
-        });
+    auto res = observe_call(*b, sql, params.size(), [&] {
+      return (*b)->query_rows(
+          sql, params, [&](const auto& reader) -> result<void> {
+            RowT row{};
+            auto dr = decode_row(reader, row);
+            if (!dr) {
+              return dr;
+            }
+            rows.push_back(std::move(row));
+            return {};
+          });
+    });
     if (!res) {
       return unexpected<error>(std::move(res).error());
     }
@@ -1099,15 +1153,17 @@ class executor_base {
     if (!b) {
       return unexpected<error>(std::move(b).error());
     }
-    return (*b)->query_rows(
-        sql, params, [&](const auto& reader) -> result<bool> {
-          RowT row{};
-          auto dr = decode_row(reader, row);
-          if (!dr) {
-            return unexpected<error>(std::move(dr).error());
-          }
-          return invoke_each_row(cb, row);
-        });
+    return observe_call(*b, sql, params.size(), [&] {
+      return (*b)->query_rows(
+          sql, params, [&](const auto& reader) -> result<bool> {
+            RowT row{};
+            auto dr = decode_row(reader, row);
+            if (!dr) {
+              return unexpected<error>(std::move(dr).error());
+            }
+            return invoke_each_row(cb, row);
+          });
+    });
   }
 
   [[nodiscard]] Derived& self() noexcept { return static_cast<Derived&>(*this); }
@@ -1317,6 +1373,18 @@ class db : public detail::executor_base<db<Backend>, Backend> {
   [[nodiscard]] Backend& backend() noexcept { return state_->backend; }
   [[nodiscard]] const Backend& backend() const noexcept {
     return state_->backend;
+  }
+
+  void set_query_observer(query_observer cb) {
+    if (state_) {
+      state_->observer = std::move(cb);
+    }
+  }
+
+  void clear_query_observer() noexcept {
+    if (state_) {
+      state_->observer = nullptr;
+    }
   }
 
   [[nodiscard]] result<tx<Backend>> begin_transaction() {
