@@ -136,9 +136,12 @@ class connection_pool {
           dirty = true;
         }
         else if (conn_->in_transaction()) {
+          auto* bp = conn_->backend_ptr();
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
           try {
-            auto rb = conn_->backend().rollback();
+            auto rb = bp ? bp->rollback()
+                         : make_error(errc::not_connected,
+                                      "database connection is not open");
             if (!rb || conn_->in_transaction()) {
               dirty = true;
             }
@@ -147,7 +150,9 @@ class connection_pool {
             dirty = true;
           }
 #else
-          auto rb = conn_->backend().rollback();
+          auto rb = bp ? bp->rollback()
+                       : make_error(errc::not_connected,
+                                    "database connection is not open");
           if (!rb || conn_->in_transaction()) {
             dirty = true;
           }

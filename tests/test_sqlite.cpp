@@ -1253,12 +1253,30 @@ TEST_CASE("sqlite tx handles, executor concept, prepare, and lifetime safety") {
     CHECK(!moved_owner.in_transaction());
     CHECK(moved_owner.from<User>().count().value() == 1);
 
-    // Custom non-ormcxx::error expected return in transaction()
+    // Custom non-ormcxx::error expected return in transaction(): commit on ok,
+    // rollback on unexpected error
     auto custom_tx = moved_owner.transaction(
         [](auto&) -> ormcxx::expected<int, std::string> { return 99; });
     REQUIRE(custom_tx.has_value());
     REQUIRE(custom_tx->has_value());
     CHECK(**custom_tx == 99);
+
+    auto custom_fail = moved_owner.transaction(
+        [&](auto& t) -> ormcxx::expected<int, std::string> {
+          auto ir = t.insert(
+              User{0, "should_rollback_custom", std::nullopt, 22, Status::Active});
+          if (!ir) {
+            return ormcxx::unexpected<std::string>("insert_err");
+          }
+          return ormcxx::unexpected<std::string>("biz_abort");
+        });
+    REQUIRE(custom_fail.has_value());
+    CHECK(!custom_fail->has_value());
+    CHECK(custom_fail->error() == "biz_abort");
+    CHECK(moved_owner.from<User>()
+              .where(col<&User::name> == "should_rollback_custom")
+              .count()
+              .value() == 0);
   }
 
   // Orphan tx outliving destroyed db must not UAF on execute/commit/dtor
@@ -1335,5 +1353,82 @@ TEST_CASE("sqlite tx handles, executor concept, prepare, and lifetime safety") {
     odb.clear_query_observer();
     REQUIRE(odb.from<User>().count().has_value());
     CHECK(events.size() == 4);
+
+    // prepared_query & prepared_command also emit query_observer events
+    std::vector<RecordedEvent> prep_events;
+    odb.set_query_observer([&](const ormcxx::query_event& ev) {
+      prep_events.push_back(
+          RecordedEvent{std::string(ev.sql), ev.param_count, ev.error_code});
+    });
+    auto pq_obs = odb.prepare(
+        odb.from<User>().where(col<&User::age> >= arg<int>).order_by<&User::id>());
+    REQUIRE(pq_obs.has_value());
+    auto pc_obs = odb.prepare(
+        odb.update<User>()
+            .set(col<&User::age>, arg<int>)
+            .where(col<&User::name> == arg<std::string_view>));
+    REQUIRE(pc_obs.has_value());
+    REQUIRE(pq_obs->all(1).has_value());
+    REQUIRE(pq_obs->one(1).has_value());
+    REQUIRE(pq_obs->each([](const User&) { return false; }, 1).has_value());
+    REQUIRE(pc_obs->execute(25, "nobody").has_value());
+    REQUIRE(prep_events.size() == 4);
+    CHECK(prep_events[0].param_count == 1);
+    CHECK(prep_events[3].param_count == 2);
+    CHECK(prep_events[3].err == ormcxx::errc::ok);
+  }
+
+  // Query builders survive db move, safely fail after db destroy / tx end / pool return
+  {
+    auto qdb = ormcxx::sqlite::open();
+    REQUIRE(qdb.has_value());
+    REQUIRE(qdb->create_table<User>().has_value());
+    REQUIRE(qdb->insert(User{0, "q_alive", std::nullopt, 30, Status::Active})
+                .has_value());
+
+    auto pending_sel = qdb->from<User>().where(col<&User::name> == "q_alive");
+    auto moved_qdb = std::move(*qdb);
+    auto after_move = pending_sel.one();
+    REQUIRE(after_move.has_value());
+    REQUIRE(after_move->has_value());
+    CHECK((*after_move)->age == 30);
+
+    // Outliving tx handle fails safely with not_connected
+    std::optional<decltype(moved_qdb.from<User>())> orphan_tx_q;
+    {
+      auto tr = moved_qdb.begin_transaction();
+      REQUIRE(tr.has_value());
+      orphan_tx_q.emplace(tr->from<User>());
+      REQUIRE(tr->commit().has_value());
+    }
+    auto after_tx_end = orphan_tx_q->all();
+    CHECK(!after_tx_end.has_value());
+    CHECK(after_tx_end.error().code == ormcxx::errc::not_connected);
+
+    // Outliving destroyed db fails safely with not_connected
+    moved_qdb.close();
+    auto after_db_close = pending_sel.all();
+    CHECK(!after_db_close.has_value());
+    CHECK(after_db_close.error().code == ormcxx::errc::not_connected);
+  }
+
+  // Query builder created from a pooled_connection cannot operate after return
+  {
+    ormcxx::connection_pool<ormcxx::sqlite> qpool(
+        ormcxx::pool_options{.min_size = 1, .max_size = 1},
+        ormcxx::sqlite::options{.path = ":memory:"});
+    std::optional<decltype(std::declval<ormcxx::db<ormcxx::sqlite>&>().from<User>())>
+        leaked_q;
+    {
+      auto c = qpool.acquire();
+      REQUIRE(c.has_value());
+      REQUIRE((*c)->create_table<User>().has_value());
+      leaked_q.emplace((*c)->from<User>());
+    }
+    auto c2 = qpool.acquire();
+    REQUIRE(c2.has_value());
+    auto stale_q_res = leaked_q->all();
+    CHECK(!stale_q_res.has_value());
+    CHECK(stale_q_res.error().code == ormcxx::errc::not_connected);
   }
 }

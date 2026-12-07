@@ -49,6 +49,97 @@ struct text_value_base {
   }
 };
 
+[[nodiscard]] inline bool parse_decimal_parts(
+    std::string_view sv, bool& neg, std::string_view& int_part,
+    std::string_view& frac_part) noexcept {
+  if (sv.empty()) {
+    return false;
+  }
+  neg = false;
+  std::size_t pos = 0;
+  if (sv[pos] == '+' || sv[pos] == '-') {
+    neg = (sv[pos] == '-');
+    ++pos;
+  }
+  if (pos >= sv.size()) {
+    return false;
+  }
+  std::size_t dot = std::string_view::npos;
+  std::size_t digit_count = 0;
+  for (std::size_t i = pos; i < sv.size(); ++i) {
+    const char c = sv[i];
+    if (c >= '0' && c <= '9') {
+      ++digit_count;
+    }
+    else if (c == '.' && dot == std::string_view::npos) {
+      dot = i;
+    }
+    else {
+      return false;
+    }
+  }
+  if (digit_count == 0) {
+    return false;
+  }
+  if (dot == std::string_view::npos) {
+    int_part = sv.substr(pos);
+    frac_part = {};
+  }
+  else {
+    int_part = sv.substr(pos, dot - pos);
+    frac_part = sv.substr(dot + 1);
+  }
+  while (!int_part.empty() && int_part.front() == '0') {
+    int_part.remove_prefix(1);
+  }
+  while (!frac_part.empty() && frac_part.back() == '0') {
+    frac_part.remove_suffix(1);
+  }
+  if (int_part.empty() && frac_part.empty()) {
+    neg = false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline std::strong_ordering compare_decimal_strings(
+    std::string_view a, std::string_view b) noexcept {
+  bool a_neg = false;
+  bool b_neg = false;
+  std::string_view a_int{};
+  std::string_view a_frac{};
+  std::string_view b_int{};
+  std::string_view b_frac{};
+  const bool a_ok = parse_decimal_parts(a, a_neg, a_int, a_frac);
+  const bool b_ok = parse_decimal_parts(b, b_neg, b_int, b_frac);
+  if (!a_ok || !b_ok) {
+    if (a_ok != b_ok) {
+      return a_ok ? std::strong_ordering::greater
+                  : std::strong_ordering::less;
+    }
+    return a <=> b;
+  }
+  if (a_neg != b_neg) {
+    return a_neg ? std::strong_ordering::less : std::strong_ordering::greater;
+  }
+  auto cmp_mag = [&]() noexcept -> std::strong_ordering {
+    if (a_int.size() != b_int.size()) {
+      return a_int.size() <=> b_int.size();
+    }
+    if (const auto r = a_int <=> b_int; r != 0) {
+      return r;
+    }
+    return a_frac <=> b_frac;
+  }();
+  if (cmp_mag == 0) {
+    return std::strong_ordering::equal;
+  }
+  if (!a_neg) {
+    return cmp_mag;
+  }
+  return (cmp_mag < 0) ? std::strong_ordering::greater
+                       : std::strong_ordering::less;
+}
+
 }  // namespace detail
 
 struct date : detail::text_value_base<date> {
@@ -68,7 +159,7 @@ struct timestamp : detail::text_value_base<timestamp> {
 };
 
 template <int Precision, int Scale>
-struct decimal : detail::text_value_base<decimal<Precision, Scale>> {
+struct decimal {
   static_assert(Precision > 0, "decimal precision must be greater than 0");
   static_assert(Scale >= 0, "decimal scale must be greater than or equal to 0");
   static_assert(Scale <= Precision,
@@ -77,7 +168,34 @@ struct decimal : detail::text_value_base<decimal<Precision, Scale>> {
   static constexpr int precision = Precision;
   static constexpr int scale = Scale;
 
-  using detail::text_value_base<decimal<Precision, Scale>>::text_value_base;
+  std::string value{};
+
+  decimal() = default;
+  decimal(const char* s) : value(s ? std::string(s) : std::string{}) {}
+  decimal(std::string s) : value(std::move(s)) {}
+  decimal(std::string_view sv) : value(sv) {}
+
+  [[nodiscard]] const char* data() const noexcept { return value.data(); }
+  [[nodiscard]] std::size_t size() const noexcept { return value.size(); }
+  [[nodiscard]] bool empty() const noexcept { return value.empty(); }
+  [[nodiscard]] std::string_view view() const noexcept { return value; }
+
+  [[nodiscard]] bool is_valid() const noexcept {
+    bool neg = false;
+    std::string_view int_part{};
+    std::string_view frac_part{};
+    return detail::parse_decimal_parts(value, neg, int_part, frac_part);
+  }
+
+  friend bool operator==(const decimal& a, const decimal& b) noexcept {
+    return detail::compare_decimal_strings(a.value, b.value) ==
+           std::strong_ordering::equal;
+  }
+
+  friend std::strong_ordering operator<=>(const decimal& a,
+                                          const decimal& b) noexcept {
+    return detail::compare_decimal_strings(a.value, b.value);
+  }
 };
 
 template <typename T>
@@ -288,7 +406,11 @@ namespace detail {
   const int n = std::snprintf(
       buf, sizeof(buf), "%04d-%02u-%02u", static_cast<int>(ymd.year()),
       static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
-  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+  if (n <= 0) {
+    return std::string{};
+  }
+  const std::size_t len = (std::min)(static_cast<std::size_t>(n), sizeof(buf) - 1);
+  return std::string(buf, len);
 }
 
 template <typename Dur>
@@ -332,7 +454,11 @@ template <typename Dur>
           static_cast<long long>(sub_us));
     }
   }
-  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+  if (n <= 0) {
+    return std::string{};
+  }
+  const std::size_t len = (std::min)(static_cast<std::size_t>(n), sizeof(buf) - 1);
+  return std::string(buf, len);
 }
 
 [[nodiscard]] inline bool parse_two_digits(std::string_view sv,

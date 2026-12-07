@@ -402,6 +402,15 @@ TEST_CASE("sql_types and to_sql_value conversions") {
 
   ormcxx::decimal<10, 2> dec{"123.45"};
   CHECK(dec == ormcxx::decimal<10, 2>(std::string_view("123.45")));
+  CHECK(dec.is_valid());
+  CHECK(ormcxx::decimal<12, 2>{"100.00"} > ormcxx::decimal<12, 2>{"20.00"});
+  CHECK(ormcxx::decimal<12, 2>{"-10.00"} > ormcxx::decimal<12, 2>{"-20.00"});
+  CHECK(ormcxx::decimal<12, 2>{"10.0"} == ormcxx::decimal<12, 2>{"10.00"});
+  CHECK(ormcxx::decimal<12, 2>{"-0.00"} == ormcxx::decimal<12, 2>{"0.00"});
+  CHECK(ormcxx::decimal<12, 2>{"00042.500"} == ormcxx::decimal<12, 2>{"42.5"});
+  CHECK(ormcxx::decimal<12, 2>{".5"} < ormcxx::decimal<12, 2>{"0.51"});
+  CHECK(!ormcxx::decimal<12, 2>{"not_a_num"}.is_valid());
+  CHECK(!ormcxx::decimal<12, 2>{""}.is_valid());
 
   // Full array without null terminator must not read out of bounds
   std::array<char, 4> full_arr{'A', 'B', 'C', 'D'};
@@ -677,6 +686,16 @@ concept can_inner_join = requires(Cond&& cond) {
   ormcxx::from<T>().template inner_join<JoinT>(std::forward<Cond>(cond));
 };
 
+template <auto MemberPtr, typename Val>
+concept can_col_eq = requires(const Val& v) {
+  ormcxx::col<MemberPtr> == v;
+};
+
+template <typename T, auto MemberPtr, typename Val>
+concept can_set_col = requires(const Val& v) {
+  ormcxx::update<T>().set(ormcxx::col<MemberPtr>, v);
+};
+
 }  // namespace constraint_probes
 
 TEST_CASE("fluent DSL parameterized SQL generation") {
@@ -865,6 +884,26 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
                                                      col<&User::id>.between(
                                                          ormcxx::arg<int>, 10))),
                                                  const char*>);
+
+    // Non-optional column rejects std::optional<T> comparisons & assignments
+    static_assert(!constraint_probes::can_col_eq<&User::id,
+                                               std::optional<std::int64_t>>);
+    static_assert(constraint_probes::can_col_eq<&User::email,
+                                              std::optional<std::string>>);
+    static_assert(!constraint_probes::can_set_col<User, &User::id,
+                                                std::optional<std::int64_t>>);
+    static_assert(constraint_probes::can_set_col<User, &User::email,
+                                               std::optional<std::string>>);
+
+    // HAVING without GROUP BY still wraps subquery in to_count_sql()
+    auto having_cnt =
+        ormcxx::select(ormcxx::count())
+            .from<Order>()
+            .having(ormcxx::count() > 0)
+            .to_count_sql(ormcxx::dialect_kind::postgresql);
+    REQUIRE(having_cnt.has_value());
+    CHECK(having_cnt->sql.find("FROM (SELECT 1 FROM \"orders\" HAVING "
+                               "(COUNT(*) > $1))") != std::string::npos);
   }
 
   SUBCASE("update_query, remove_query, and find_by_pk SQL") {

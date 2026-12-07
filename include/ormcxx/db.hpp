@@ -527,6 +527,148 @@ struct db_state {
   std::shared_ptr<bool> session_epoch{std::make_shared<bool>(true)};
 };
 
+template <db_backend Backend, typename Fn>
+auto observe_with_state(const std::shared_ptr<db_state<Backend>>& state,
+                        std::string_view sql, std::size_t param_count,
+                        Fn&& fn) {
+  if (!state || !state->observer) {
+    return std::invoke(std::forward<Fn>(fn));
+  }
+  const auto start = std::chrono::steady_clock::now();
+  auto res = std::invoke(std::forward<Fn>(fn));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - start);
+  if (state->observer) {
+    state->observer(query_event{
+        sql,
+        param_count,
+        elapsed,
+        res ? errc::ok : res.error().code,
+    });
+  }
+  return res;
+}
+
+template <db_backend Backend>
+[[nodiscard]] inline result<std::uint64_t> execute_built_with_state(
+    const std::shared_ptr<db_state<Backend>>& state, std::string_view sql,
+    std::span<const sql_value> params) {
+  if (!state || !state->backend.is_open()) {
+    return make_error(errc::not_connected,
+                      "database or transaction handle is not active");
+  }
+  return observe_with_state(state, sql, params.size(),
+                            [&] { return state->backend.execute(sql, params); });
+}
+
+template <query_row_type RowT, db_backend Backend>
+[[nodiscard]] inline result<std::vector<RowT>> query_built_with_state(
+    const std::shared_ptr<db_state<Backend>>& state, std::string_view sql,
+    std::span<const sql_value> params) {
+  if (!state || !state->backend.is_open()) {
+    return make_error(errc::not_connected,
+                      "database or transaction handle is not active");
+  }
+  std::vector<RowT> rows;
+  auto res = observe_with_state(state, sql, params.size(), [&] {
+    return state->backend.query_rows(
+        sql, params, [&](const auto& reader) -> result<void> {
+          RowT row{};
+          auto dr = decode_row(reader, row);
+          if (!dr) {
+            return dr;
+          }
+          rows.push_back(std::move(row));
+          return {};
+        });
+  });
+  if (!res) {
+    return unexpected<error>(std::move(res).error());
+  }
+  return rows;
+}
+
+template <query_row_type RowT, db_backend Backend, typename Callback>
+[[nodiscard]] inline result<void> query_each_built_with_state(
+    const std::shared_ptr<db_state<Backend>>& state, std::string_view sql,
+    std::span<const sql_value> params, Callback&& cb) {
+  if (!state || !state->backend.is_open()) {
+    return make_error(errc::not_connected,
+                      "database or transaction handle is not active");
+  }
+  return observe_with_state(state, sql, params.size(), [&] {
+    return state->backend.query_rows(
+        sql, params, [&](const auto& reader) -> result<bool> {
+          RowT row{};
+          auto dr = decode_row(reader, row);
+          if (!dr) {
+            return unexpected<error>(std::move(dr).error());
+          }
+          return invoke_each_row(cb, row);
+        });
+  });
+}
+
+template <db_backend Backend>
+class executor_ref {
+ public:
+  executor_ref() = default;
+  executor_ref(std::weak_ptr<db_state<Backend>> state,
+               std::weak_ptr<bool> epoch, std::weak_ptr<bool> tx_alive = {},
+               bool is_tx = false) noexcept
+      : state_(std::move(state)),
+        epoch_(std::move(epoch)),
+        tx_alive_(std::move(tx_alive)),
+        is_tx_(is_tx) {}
+
+  [[nodiscard]] const executor_ref* operator->() const noexcept { return this; }
+
+  [[nodiscard]] static constexpr dialect_kind dialect() noexcept {
+    return Backend::dialect_v;
+  }
+
+  [[nodiscard]] result<std::uint64_t> execute_built(
+      std::string_view sql, std::span<const sql_value> params) const {
+    return execute_built_with_state(active_state(), sql, params);
+  }
+
+  template <query_row_type RowT>
+  [[nodiscard]] result<std::vector<RowT>> query_built(
+      std::string_view sql, std::span<const sql_value> params) const {
+    return query_built_with_state<RowT>(active_state(), sql, params);
+  }
+
+  template <query_row_type RowT, typename Callback>
+  [[nodiscard]] result<void> query_each_built(
+      std::string_view sql, std::span<const sql_value> params,
+      Callback&& cb) const {
+    return query_each_built_with_state<RowT>(active_state(), sql, params,
+                                             std::forward<Callback>(cb));
+  }
+
+ private:
+  [[nodiscard]] std::shared_ptr<db_state<Backend>> active_state()
+      const noexcept {
+    auto e = epoch_.lock();
+    if (!e || !*e) {
+      return nullptr;
+    }
+    if (is_tx_) {
+      auto t = tx_alive_.lock();
+      if (!t || !*t) {
+        return nullptr;
+      }
+    }
+    auto s = state_.lock();
+    return (s && s->backend.is_open()) ? s : nullptr;
+  }
+
+  std::weak_ptr<db_state<Backend>> state_{};
+  std::weak_ptr<bool> epoch_{};
+  std::weak_ptr<bool> tx_alive_{};
+  bool is_tx_{false};
+};
+
 template <typename Derived, db_backend Backend>
 class executor_base;
 
@@ -544,21 +686,28 @@ class prepared_query {
   template <sql_bind_value... Args>
     requires matching_params<ParamsTuple, Args...>
   [[nodiscard]] result<std::vector<RowT>> all(const Args&... args) {
+    auto s = active_state();
+    if (!s) {
+      return make_error(errc::not_connected,
+                        "prepared statement is no longer active");
+    }
     auto params = detail::bind_template_params(slots_, args...);
     if (!params) {
       return unexpected<error>(std::move(params).error());
     }
     std::vector<RowT> rows;
-    auto res = stmt_.query_rows(
-        *params, [&](const auto& reader) -> result<void> {
-          RowT row{};
-          auto dr = detail::decode_row(reader, row);
-          if (!dr) {
-            return dr;
-          }
-          rows.push_back(std::move(row));
-          return {};
-        });
+    auto res = detail::observe_with_state(s, sql_, params->size(), [&] {
+      return stmt_.query_rows(
+          *params, [&](const auto& reader) -> result<void> {
+            RowT row{};
+            auto dr = detail::decode_row(reader, row);
+            if (!dr) {
+              return dr;
+            }
+            rows.push_back(std::move(row));
+            return {};
+          });
+    });
     if (!res) {
       return unexpected<error>(std::move(res).error());
     }
@@ -568,21 +717,28 @@ class prepared_query {
   template <sql_bind_value... Args>
     requires matching_params<ParamsTuple, Args...>
   [[nodiscard]] result<std::optional<RowT>> one(const Args&... args) {
+    auto s = active_state();
+    if (!s) {
+      return make_error(errc::not_connected,
+                        "prepared statement is no longer active");
+    }
     auto params = detail::bind_template_params(slots_, args...);
     if (!params) {
       return unexpected<error>(std::move(params).error());
     }
     std::optional<RowT> out;
-    auto res = stmt_.query_rows(
-        *params, [&](const auto& reader) -> result<bool> {
-          RowT row{};
-          auto dr = detail::decode_row(reader, row);
-          if (!dr) {
-            return unexpected<error>(std::move(dr).error());
-          }
-          out = std::move(row);
-          return false;
-        });
+    auto res = detail::observe_with_state(s, sql_, params->size(), [&] {
+      return stmt_.query_rows(
+          *params, [&](const auto& reader) -> result<bool> {
+            RowT row{};
+            auto dr = detail::decode_row(reader, row);
+            if (!dr) {
+              return unexpected<error>(std::move(dr).error());
+            }
+            out = std::move(row);
+            return false;
+          });
+    });
     if (!res) {
       return unexpected<error>(std::move(res).error());
     }
@@ -592,19 +748,26 @@ class prepared_query {
   template <typename Callback, sql_bind_value... Args>
     requires matching_params<ParamsTuple, Args...>
   [[nodiscard]] result<void> each(Callback&& cb, const Args&... args) {
+    auto s = active_state();
+    if (!s) {
+      return make_error(errc::not_connected,
+                        "prepared statement is no longer active");
+    }
     auto params = detail::bind_template_params(slots_, args...);
     if (!params) {
       return unexpected<error>(std::move(params).error());
     }
-    return stmt_.query_rows(
-        *params, [&](const auto& reader) -> result<bool> {
-          RowT row{};
-          auto dr = detail::decode_row(reader, row);
-          if (!dr) {
-            return unexpected<error>(std::move(dr).error());
-          }
-          return detail::invoke_each_row(cb, row);
-        });
+    return detail::observe_with_state(s, sql_, params->size(), [&] {
+      return stmt_.query_rows(
+          *params, [&](const auto& reader) -> result<bool> {
+            RowT row{};
+            auto dr = detail::decode_row(reader, row);
+            if (!dr) {
+              return unexpected<error>(std::move(dr).error());
+            }
+            return detail::invoke_each_row(cb, row);
+          });
+    });
   }
 
  private:
@@ -612,11 +775,30 @@ class prepared_query {
   friend class detail::executor_base;
 
   prepared_query(typename Backend::prepared_statement stmt,
-                 std::vector<std::optional<sql_value>> slots) noexcept
-      : stmt_(std::move(stmt)), slots_(std::move(slots)) {}
+                 std::vector<std::optional<sql_value>> slots,
+                 std::weak_ptr<detail::db_state<Backend>> state,
+                 std::weak_ptr<bool> epoch, std::string sql) noexcept
+      : stmt_(std::move(stmt)),
+        slots_(std::move(slots)),
+        state_(std::move(state)),
+        epoch_(std::move(epoch)),
+        sql_(std::move(sql)) {}
+
+  [[nodiscard]] std::shared_ptr<detail::db_state<Backend>> active_state()
+      const noexcept {
+    auto e = epoch_.lock();
+    if (!e || !*e) {
+      return nullptr;
+    }
+    auto s = state_.lock();
+    return (s && s->backend.is_open()) ? s : nullptr;
+  }
 
   typename Backend::prepared_statement stmt_;
   std::vector<std::optional<sql_value>> slots_{};
+  std::weak_ptr<detail::db_state<Backend>> state_{};
+  std::weak_ptr<bool> epoch_{};
+  std::string sql_{};
 };
 
 template <db_backend Backend, typename ParamsTuple>
@@ -631,11 +813,17 @@ class prepared_command {
   template <sql_bind_value... Args>
     requires matching_params<ParamsTuple, Args...>
   [[nodiscard]] result<std::uint64_t> execute(const Args&... args) {
+    auto s = active_state();
+    if (!s) {
+      return make_error(errc::not_connected,
+                        "prepared command is no longer active");
+    }
     auto params = detail::bind_template_params(slots_, args...);
     if (!params) {
       return unexpected<error>(std::move(params).error());
     }
-    return stmt_.execute(*params);
+    return detail::observe_with_state(s, sql_, params->size(),
+                                      [&] { return stmt_.execute(*params); });
   }
 
  private:
@@ -643,11 +831,30 @@ class prepared_command {
   friend class detail::executor_base;
 
   prepared_command(typename Backend::prepared_statement stmt,
-                   std::vector<std::optional<sql_value>> slots) noexcept
-      : stmt_(std::move(stmt)), slots_(std::move(slots)) {}
+                   std::vector<std::optional<sql_value>> slots,
+                   std::weak_ptr<detail::db_state<Backend>> state,
+                   std::weak_ptr<bool> epoch, std::string sql) noexcept
+      : stmt_(std::move(stmt)),
+        slots_(std::move(slots)),
+        state_(std::move(state)),
+        epoch_(std::move(epoch)),
+        sql_(std::move(sql)) {}
+
+  [[nodiscard]] std::shared_ptr<detail::db_state<Backend>> active_state()
+      const noexcept {
+    auto e = epoch_.lock();
+    if (!e || !*e) {
+      return nullptr;
+    }
+    auto s = state_.lock();
+    return (s && s->backend.is_open()) ? s : nullptr;
+  }
 
   typename Backend::prepared_statement stmt_;
   std::vector<std::optional<sql_value>> slots_{};
+  std::weak_ptr<detail::db_state<Backend>> state_{};
+  std::weak_ptr<bool> epoch_{};
+  std::string sql_{};
 };
 
 namespace detail {
@@ -824,8 +1031,9 @@ class executor_base {
   }
 
   template <entity_type T>
-  [[nodiscard]] update_query<T, Derived*> update() {
-    return update_query<T, Derived*>(&self());
+  [[nodiscard]] update_query<T, detail::executor_ref<Backend>> update() {
+    return update_query<T, detail::executor_ref<Backend>>(
+        self().make_executor_ref());
   }
 
   template <entity_type T>
@@ -866,8 +1074,9 @@ class executor_base {
   }
 
   template <entity_type T>
-  [[nodiscard]] remove_query<T, Derived*> remove() {
-    return remove_query<T, Derived*>(&self());
+  [[nodiscard]] remove_query<T, detail::executor_ref<Backend>> remove() {
+    return remove_query<T, detail::executor_ref<Backend>>(
+        self().make_executor_ref());
   }
 
   template <entity_type T, sql_bind_value... PkArgs>
@@ -950,9 +1159,12 @@ class executor_base {
   }
 
   template <entity_type T>
-  [[nodiscard]] select_query<T, table_list<T>, table_list<T>, Derived*, T>
+  [[nodiscard]] select_query<T, table_list<T>, table_list<T>,
+                             detail::executor_ref<Backend>, T>
   from() {
-    return select_query<T, table_list<T>, table_list<T>, Derived*, T>(&self());
+    return select_query<T, table_list<T>, table_list<T>,
+                        detail::executor_ref<Backend>, T>(
+        self().make_executor_ref());
   }
 
   template <select_projection... Projs>
@@ -961,7 +1173,8 @@ class executor_base {
     using row_t =
         std::tuple<typename std::remove_cvref_t<Projs>::value_type...>;
     using proj_tables = merge_proj_tables_t<Projs...>;
-    select_starter<Derived*, row_t, proj_tables> starter{&self(), {}};
+    select_starter<detail::executor_ref<Backend>, row_t, proj_tables> starter{
+        self().make_executor_ref(), {}};
     starter.projections_.reserve(sizeof...(Projs));
     (starter.projections_.push_back(projection_to_expr(projs)), ...);
     return starter;
@@ -1050,7 +1263,8 @@ class executor_base {
       return unexpected<error>(std::move(stmt).error());
     }
     return prepared_query<Backend, RowT, typename query_t::params_type>(
-        std::move(*stmt), std::move(tmpl->slots));
+        std::move(*stmt), std::move(tmpl->slots), b->state,
+        b->state->session_epoch, std::move(tmpl->sql));
   }
 
   template <entity_type T, typename DB, typename Params>
@@ -1096,78 +1310,24 @@ class executor_base {
   template <typename Fn>
   static auto observe_call(const backend_access& access, std::string_view sql,
                            std::size_t param_count, Fn&& fn) {
-    const auto& obs = access.state->observer;
-    if (!obs) {
-      return std::invoke(std::forward<Fn>(fn));
-    }
-    const auto start = std::chrono::steady_clock::now();
-    auto res = std::invoke(std::forward<Fn>(fn));
-    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - start);
-    obs(query_event{
-        sql,
-        param_count,
-        elapsed,
-        res ? errc::ok : res.error().code,
-    });
-    return res;
-  }
-
-  [[nodiscard]] result<std::uint64_t> execute_built(
-      std::string_view sql, std::span<const sql_value> params) {
-    auto b = active_backend();
-    if (!b) {
-      return unexpected<error>(std::move(b).error());
-    }
-    return observe_call(*b, sql, params.size(),
-                        [&] { return (*b)->execute(sql, params); });
+    return observe_with_state(access.state, sql, param_count,
+                              std::forward<Fn>(fn));
   }
 
   template <query_row_type RowT>
   [[nodiscard]] result<std::vector<RowT>> query_built(
       std::string_view sql, std::span<const sql_value> params) {
-    auto b = active_backend();
-    if (!b) {
-      return unexpected<error>(std::move(b).error());
-    }
-    std::vector<RowT> rows;
-    auto res = observe_call(*b, sql, params.size(), [&] {
-      return (*b)->query_rows(
-          sql, params, [&](const auto& reader) -> result<void> {
-            RowT row{};
-            auto dr = decode_row(reader, row);
-            if (!dr) {
-              return dr;
-            }
-            rows.push_back(std::move(row));
-            return {};
-          });
-    });
-    if (!res) {
-      return unexpected<error>(std::move(res).error());
-    }
-    return rows;
+    auto s = self().active_state();
+    return query_built_with_state<RowT>(s, sql, params);
   }
 
   template <query_row_type RowT, typename Callback>
   [[nodiscard]] result<void> query_each_built(std::string_view sql,
                                               std::span<const sql_value> params,
                                               Callback&& cb) {
-    auto b = active_backend();
-    if (!b) {
-      return unexpected<error>(std::move(b).error());
-    }
-    return observe_call(*b, sql, params.size(), [&] {
-      return (*b)->query_rows(
-          sql, params, [&](const auto& reader) -> result<bool> {
-            RowT row{};
-            auto dr = decode_row(reader, row);
-            if (!dr) {
-              return unexpected<error>(std::move(dr).error());
-            }
-            return invoke_each_row(cb, row);
-          });
-    });
+    auto s = self().active_state();
+    return query_each_built_with_state<RowT>(s, sql, params,
+                                             std::forward<Callback>(cb));
   }
 
   [[nodiscard]] Derived& self() noexcept { return static_cast<Derived&>(*this); }
@@ -1198,8 +1358,9 @@ class executor_base {
     if (!stmt) {
       return unexpected<error>(std::move(stmt).error());
     }
-    return prepared_command<Backend, Params>(std::move(*stmt),
-                                             std::move(tmpl->slots));
+    return prepared_command<Backend, Params>(
+        std::move(*stmt), std::move(tmpl->slots), b->state,
+        b->state->session_epoch, std::move(tmpl->sql));
   }
 };
 
@@ -1217,12 +1378,14 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
 
   tx(tx&& other) noexcept
       : state_(std::move(other.state_)),
+        tx_alive_(std::move(other.tx_alive_)),
         active_(std::exchange(other.active_, false)) {}
 
   tx& operator=(tx&& other) noexcept {
     if (this != &other) {
       release_rollback();
       state_ = std::move(other.state_);
+      tx_alive_ = std::move(other.tx_alive_);
       active_ = std::exchange(other.active_, false);
     }
     return *this;
@@ -1238,6 +1401,10 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
     auto s = state_.lock();
     if (!s || !s->backend.is_open()) {
       active_ = false;
+      if (tx_alive_) {
+        *tx_alive_ = false;
+        tx_alive_.reset();
+      }
       return make_error(errc::not_connected,
                         "database connection is no longer open");
     }
@@ -1245,6 +1412,10 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
     if (r) {
       active_ = false;
       s->active_tx = false;
+      if (tx_alive_) {
+        *tx_alive_ = false;
+        tx_alive_.reset();
+      }
     }
     return r;
   }
@@ -1255,6 +1426,10 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
                         "transaction is no longer active");
     }
     active_ = false;
+    if (tx_alive_) {
+      *tx_alive_ = false;
+      tx_alive_.reset();
+    }
     auto s = state_.lock();
     if (!s || !s->backend.is_open()) {
       return make_error(errc::not_connected,
@@ -1279,12 +1454,19 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
   friend class db<Backend>;
   friend class detail::executor_base<tx<Backend>, Backend>;
 
-  explicit tx(std::weak_ptr<detail::db_state<Backend>> state) noexcept
-      : state_(std::move(state)), active_(!state_.expired()) {}
+  explicit tx(std::weak_ptr<detail::db_state<Backend>> state,
+              std::shared_ptr<bool> tx_alive) noexcept
+      : state_(std::move(state)),
+        tx_alive_(std::move(tx_alive)),
+        active_(!state_.expired()) {}
 
   void release_rollback() noexcept {
     if (active_) {
       active_ = false;
+      if (tx_alive_) {
+        *tx_alive_ = false;
+        tx_alive_.reset();
+      }
       if (auto s = state_.lock()) {
         if (!s->backend.is_open()) {
           s->active_tx = false;
@@ -1318,7 +1500,18 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
     return (s && s->backend.is_open()) ? s : nullptr;
   }
 
+  [[nodiscard]] detail::executor_ref<Backend> make_executor_ref()
+      const noexcept {
+    if (!active_) {
+      return {};
+    }
+    auto s = state_.lock();
+    return detail::executor_ref<Backend>(
+        state_, s ? s->session_epoch : std::weak_ptr<bool>{}, tx_alive_, true);
+  }
+
   std::weak_ptr<detail::db_state<Backend>> state_{};
+  std::shared_ptr<bool> tx_alive_{};
   bool active_{false};
 };
 
@@ -1427,6 +1620,12 @@ class db : public detail::executor_base<db<Backend>, Backend> {
   [[nodiscard]] const Backend& backend() const noexcept {
     return state_->backend;
   }
+  [[nodiscard]] Backend* backend_ptr() noexcept {
+    return state_ ? &state_->backend : nullptr;
+  }
+  [[nodiscard]] const Backend* backend_ptr() const noexcept {
+    return state_ ? &state_->backend : nullptr;
+  }
 
   void set_query_observer(query_observer cb) {
     if (state_) {
@@ -1448,20 +1647,22 @@ class db : public detail::executor_base<db<Backend>, Backend> {
       return make_error(errc::transaction_failed,
                         "transaction is already active on this connection");
     }
+    auto tx_alive = std::make_shared<bool>(true);
     auto r = state_->backend.begin();
     if (!r) {
       return unexpected<error>(std::move(r).error());
     }
     state_->active_tx = true;
-    return tx<Backend>(state_);
+    return tx<Backend>(state_, std::move(tx_alive));
   }
 
   template <typename Fn>
     requires std::invocable<Fn, tx<Backend>&>
   auto transaction(Fn&& fn) {
     using ret_t = std::remove_cvref_t<std::invoke_result_t<Fn, tx<Backend>&>>;
+    constexpr bool any_expected_ret = detail::is_expected_v<ret_t>;
     constexpr bool expected_error_ret =
-        detail::is_expected_v<ret_t> &&
+        any_expected_ret &&
         std::constructible_from<typename detail::unwrap_expected_error_t<ret_t>,
                                 error>;
     auto handle = begin_transaction();
@@ -1497,6 +1698,22 @@ class db : public detail::executor_base<db<Backend>, Backend> {
       }
       return res;
     }
+    else if constexpr (any_expected_ret) {
+      auto res = std::invoke(std::forward<Fn>(fn), *handle);
+      if (!res) {
+        if (handle->is_active()) {
+          (void)handle->rollback();
+        }
+        return expected<ret_t, error>(std::in_place, std::move(res));
+      }
+      if (handle->is_active()) {
+        auto cr = handle->commit();
+        if (!cr) {
+          return expected<ret_t, error>(unexpect, std::move(cr).error());
+        }
+      }
+      return expected<ret_t, error>(std::in_place, std::move(res));
+    }
     else {
       auto res = std::invoke(std::forward<Fn>(fn), *handle);
       if (handle->is_active()) {
@@ -1526,6 +1743,12 @@ class db : public detail::executor_base<db<Backend>, Backend> {
   [[nodiscard]] std::shared_ptr<detail::db_state<Backend>>
   active_state() noexcept {
     return (state_ && state_->backend.is_open()) ? state_ : nullptr;
+  }
+
+  [[nodiscard]] detail::executor_ref<Backend> make_executor_ref()
+      const noexcept {
+    return detail::executor_ref<Backend>(
+        state_, state_ ? state_->session_epoch : std::weak_ptr<bool>{});
   }
 
   std::shared_ptr<detail::db_state<Backend>> state_{};

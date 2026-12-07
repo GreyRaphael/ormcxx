@@ -251,6 +251,9 @@ consteval bool is_sql_comparable_scalar() noexcept {
       return is_sql_comparable_scalar<ColValueT, V>();
     }
   }
+  else if constexpr (is_optional_v<RawA> && !is_optional_v<ColValueT>) {
+    return false;
+  }
   else {
     using A = unwrap_optional_t<RawA>;
     if constexpr (std::same_as<C, bool>) {
@@ -315,10 +318,15 @@ consteval bool is_sql_assignable_scalar() noexcept {
     }
   }
   else if constexpr (is_blob_v<C>) {
-    using A = unwrap_optional_t<RawA>;
-    return std::same_as<RawA, param_t> || is_blob_v<A> ||
-           std::same_as<A, std::span<const std::byte>> ||
-           std::same_as<A, std::span<std::byte>>;
+    if constexpr (is_optional_v<RawA> && !is_optional_v<ColValueT>) {
+      return false;
+    }
+    else {
+      using A = unwrap_optional_t<RawA>;
+      return std::same_as<RawA, param_t> || is_blob_v<A> ||
+             std::same_as<A, std::span<const std::byte>> ||
+             std::same_as<A, std::span<std::byte>>;
+    }
   }
   else {
     return is_sql_comparable_scalar<ColValueT, ArgT>();
@@ -2140,7 +2148,7 @@ class select_query {
     prepared_template tmpl;
     std::size_t param_index = 0;
 
-    if (group_by_.empty()) {
+    if (group_by_.empty() && having_.empty()) {
       tmpl.sql.append("SELECT COUNT(*)");
       append_from_and_clauses_template(tmpl.sql, tmpl.slots, d, param_index,
                                        false);
