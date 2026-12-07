@@ -151,38 +151,32 @@ struct expr {
 namespace detail {
 
 template <typename T>
-struct is_arg_marker : std::false_type {};
+inline constexpr bool is_arg_marker_raw_v = false;
 
 template <sql_bind_value T>
-struct is_arg_marker<arg_t<T>> : std::true_type {};
+inline constexpr bool is_arg_marker_raw_v<arg_t<T>> = true;
 
 template <typename T>
 inline constexpr bool is_arg_marker_v =
-    is_arg_marker<std::remove_cvref_t<T>>::value;
+    is_arg_marker_raw_v<std::remove_cvref_t<T>>;
 
 template <typename T, typename List>
-struct table_list_contains : std::false_type {};
+inline constexpr bool table_list_contains_raw_v = false;
 
 template <typename T, typename... Ts>
-struct table_list_contains<T, table_list<Ts...>>
-    : std::bool_constant<(std::same_as<std::remove_cvref_t<T>,
-                                       std::remove_cvref_t<Ts>> ||
-                          ...)> {};
+inline constexpr bool table_list_contains_raw_v<T, table_list<Ts...>> =
+    (std::same_as<T, std::remove_cvref_t<Ts>> || ...);
 
 template <typename T, typename List>
 inline constexpr bool table_list_contains_v =
-    table_list_contains<std::remove_cvref_t<T>, List>::value;
+    table_list_contains_raw_v<std::remove_cvref_t<T>, List>;
 
 template <typename Sub, typename Super>
-struct table_list_is_subset : std::false_type {};
+inline constexpr bool table_list_is_subset_v = false;
 
 template <typename... Ts, typename Super>
-struct table_list_is_subset<table_list<Ts...>, Super>
-    : std::bool_constant<(table_list_contains_v<Ts, Super> && ...)> {};
-
-template <typename Sub, typename Super>
-inline constexpr bool table_list_is_subset_v =
-    table_list_is_subset<Sub, Super>::value;
+inline constexpr bool table_list_is_subset_v<table_list<Ts...>, Super> =
+    (table_list_contains_v<Ts, Super> && ...);
 
 template <typename L1, typename L2>
 struct table_list_merge;
@@ -356,21 +350,18 @@ consteval bool arg_matches_slot() noexcept {
   }
 }
 
-template <typename ParamsTuple, typename ArgsTuple, std::size_t... Is>
-consteval bool args_match_params_impl(std::index_sequence<Is...>) noexcept {
-  return (arg_matches_slot<std::tuple_element_t<Is, ParamsTuple>,
-                           std::tuple_element_t<Is, ArgsTuple>>() &&
-          ...);
-}
-
 template <typename ParamsTuple, typename... Args>
 consteval bool args_match_params() noexcept {
   if constexpr (sizeof...(Args) != std::tuple_size_v<ParamsTuple>) {
     return false;
   }
   else {
-    return args_match_params_impl<ParamsTuple, std::tuple<Args...>>(
-        std::make_index_sequence<sizeof...(Args)>{});
+    using args_t = std::tuple<Args...>;
+    return []<std::size_t... Is>(std::index_sequence<Is...>) consteval noexcept {
+      return (arg_matches_slot<std::tuple_element_t<Is, ParamsTuple>,
+                               std::tuple_element_t<Is, args_t>>() &&
+              ...);
+    }(std::make_index_sequence<sizeof...(Args)>{});
   }
 }
 
@@ -453,16 +444,30 @@ template <typename T>
 using sum_result_t = typename sum_result<T>::type;
 
 template <typename T>
-struct is_column : std::false_type {};
+inline constexpr bool is_column_raw_v = false;
 
 template <typename T>
-struct is_nullable_col : std::false_type {};
+inline constexpr bool is_nullable_col_raw_v = false;
 
 template <typename T>
-struct is_agg_col : std::false_type {};
+inline constexpr bool is_agg_col_raw_v = false;
 
 template <typename T>
-struct is_typed_expr : std::false_type {};
+inline constexpr bool is_typed_expr_raw_v = false;
+
+template <typename T>
+inline constexpr bool is_column_v = is_column_raw_v<std::remove_cvref_t<T>>;
+
+template <typename T>
+inline constexpr bool is_nullable_col_v =
+    is_nullable_col_raw_v<std::remove_cvref_t<T>>;
+
+template <typename T>
+inline constexpr bool is_agg_col_v = is_agg_col_raw_v<std::remove_cvref_t<T>>;
+
+template <typename T>
+inline constexpr bool is_typed_expr_v =
+    is_typed_expr_raw_v<std::remove_cvref_t<T>>;
 
 template <auto MemberPtr, typename OwnerT>
 concept member_ptr_of =
@@ -551,12 +556,12 @@ struct typed_expr {
 namespace detail {
 
 template <typename Tables, typename Params>
-struct is_typed_expr<typed_expr<Tables, Params>> : std::true_type {};
+inline constexpr bool is_typed_expr_raw_v<typed_expr<Tables, Params>> = true;
 
 }  // namespace detail
 
 template <typename T>
-concept sql_condition = detail::is_typed_expr<std::remove_cvref_t<T>>::value;
+concept sql_condition = detail::is_typed_expr_v<T>;
 
 template <typename Cond, typename Tables>
 concept scoped_condition =
@@ -824,10 +829,11 @@ template <typename OwnerT, typename ValueT>
 namespace detail {
 
 template <typename OwnerT, typename ValueT>
-struct is_column<column<OwnerT, ValueT>> : std::true_type {};
+inline constexpr bool is_column_raw_v<column<OwnerT, ValueT>> = true;
 
 template <typename OwnerT, typename ValueT>
-struct is_nullable_col<nullable_col<OwnerT, ValueT>> : std::true_type {};
+inline constexpr bool is_nullable_col_raw_v<nullable_col<OwnerT, ValueT>> =
+    true;
 
 template <auto MemberPtr>
   requires std::is_member_object_pointer_v<
@@ -1008,7 +1014,7 @@ struct agg_col {
 namespace detail {
 
 template <typename ValueT, typename Tables>
-struct is_agg_col<agg_col<ValueT, Tables>> : std::true_type {};
+inline constexpr bool is_agg_col_raw_v<agg_col<ValueT, Tables>> = true;
 
 template <typename Proj>
 struct proj_tables;
@@ -1051,16 +1057,25 @@ struct order_by_clause {
 };
 
 template <typename T>
-struct is_typed_sort_term : std::false_type {};
+inline constexpr bool is_typed_sort_term_raw_v = false;
 
 template <typename OwnerT>
-struct is_typed_sort_term<typed_sort_term<OwnerT>> : std::true_type {};
+inline constexpr bool is_typed_sort_term_raw_v<typed_sort_term<OwnerT>> = true;
 
 template <typename T>
-struct is_typed_agg_sort_term : std::false_type {};
+inline constexpr bool is_typed_sort_term_v =
+    is_typed_sort_term_raw_v<std::remove_cvref_t<T>>;
+
+template <typename T>
+inline constexpr bool is_typed_agg_sort_term_raw_v = false;
 
 template <typename Tables>
-struct is_typed_agg_sort_term<typed_agg_sort_term<Tables>> : std::true_type {};
+inline constexpr bool is_typed_agg_sort_term_raw_v<typed_agg_sort_term<Tables>> =
+    true;
+
+template <typename T>
+inline constexpr bool is_typed_agg_sort_term_v =
+    is_typed_agg_sort_term_raw_v<std::remove_cvref_t<T>>;
 
 template <typename T>
 struct item_tables;
@@ -1240,29 +1255,25 @@ max(column<Owner, ValueT> c) {
 
 template <typename T>
 concept select_projection =
-    detail::is_column<std::remove_cvref_t<T>>::value ||
-    detail::is_nullable_col<std::remove_cvref_t<T>>::value ||
-    detail::is_agg_col<std::remove_cvref_t<T>>::value;
+    detail::is_column_v<T> || detail::is_nullable_col_v<T> ||
+    detail::is_agg_col_v<T>;
 
 template <typename T>
 concept order_by_item =
-    detail::is_column<std::remove_cvref_t<T>>::value ||
-    detail::is_typed_sort_term<std::remove_cvref_t<T>>::value ||
-    detail::is_agg_col<std::remove_cvref_t<T>>::value ||
-    detail::is_typed_agg_sort_term<std::remove_cvref_t<T>>::value;
+    detail::is_column_v<T> || detail::is_typed_sort_term_v<T> ||
+    detail::is_agg_col_v<T> || detail::is_typed_agg_sort_term_v<T>;
 
 namespace detail {
 
 template <typename Item>
 [[nodiscard]] inline order_by_clause to_order_by_clause(const Item& item) {
-  using Raw = std::remove_cvref_t<Item>;
-  if constexpr (is_typed_sort_term<Raw>::value) {
+  if constexpr (is_typed_sort_term_v<Item>) {
     return {item.term.table, item.term.name, {}, item.term.descending};
   }
-  else if constexpr (is_typed_agg_sort_term<Raw>::value) {
+  else if constexpr (is_typed_agg_sort_term_v<Item>) {
     return {{}, {}, item.expression, item.descending};
   }
-  else if constexpr (is_agg_col<Raw>::value) {
+  else if constexpr (is_agg_col_v<Item>) {
     return {{}, {}, item.projection, false};
   }
   else {
@@ -1272,7 +1283,7 @@ template <typename Item>
 
 template <typename Proj>
 [[nodiscard]] inline expr projection_to_expr(const Proj& p) {
-  if constexpr (is_agg_col<std::remove_cvref_t<Proj>>::value) {
+  if constexpr (is_agg_col_v<Proj>) {
     return p.projection;
   }
   else {

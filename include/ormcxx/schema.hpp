@@ -78,10 +78,9 @@ struct count_attrs_if<Pred, std::tuple<Ts...>>
            (Pred<std::remove_cvref_t<Ts>>::value ? std::size_t{1}
                                                  : std::size_t{0}))> {};
 
-template <typename Meta, std::size_t... Is>
-consteval bool has_unique_column_names(std::index_sequence<Is...>) noexcept {
-  constexpr std::size_t N = sizeof...(Is);
-  const auto& names = Meta::names;
+template <std::size_t N>
+consteval bool has_unique_column_names(
+    const std::array<std::string_view, N>& names) noexcept {
   for (std::size_t i = 0; i < N; ++i) {
     if (names[i].empty()) {
       return false;
@@ -129,8 +128,7 @@ struct entity_meta {
   static constexpr std::size_t column_count = meta_t::count;
   static_assert(column_count > 0,
                 "entity struct must have at least one active column");
-  static_assert(detail::has_unique_column_names<meta_t>(
-                    std::make_index_sequence<column_count>{}),
+  static_assert(detail::has_unique_column_names(meta_t::names),
                 "entity struct has empty or duplicate column names");
 
   [[nodiscard]] static consteval std::string_view table_name() noexcept {
@@ -223,38 +221,35 @@ struct entity_meta {
   };
 
  private:
-  template <std::size_t... Is>
-  static consteval std::array<bool, column_count> compute_pk_flags(
-      std::index_sequence<Is...>) noexcept {
-    return {column_meta<Is>::is_primary_key...};
+  enum class flag_kind { pk, auto_inc, insert, non_pk };
+
+  template <flag_kind K>
+  static consteval std::array<bool, column_count> compute_flags() noexcept {
+    return []<std::size_t... Is>(
+               std::index_sequence<Is...>) consteval noexcept {
+      if constexpr (K == flag_kind::pk) {
+        return std::array<bool, column_count>{
+            column_meta<Is>::is_primary_key...};
+      }
+      else if constexpr (K == flag_kind::auto_inc) {
+        return std::array<bool, column_count>{
+            column_meta<Is>::is_auto_increment...};
+      }
+      else if constexpr (K == flag_kind::insert) {
+        return std::array<bool, column_count>{
+            (!column_meta<Is>::skip_on_insert)...};
+      }
+      else {
+        return std::array<bool, column_count>{
+            (!column_meta<Is>::is_primary_key)...};
+      }
+    }(std::make_index_sequence<column_count>{});
   }
 
-  template <std::size_t... Is>
-  static consteval std::array<bool, column_count> compute_auto_flags(
-      std::index_sequence<Is...>) noexcept {
-    return {column_meta<Is>::is_auto_increment...};
-  }
-
-  template <std::size_t... Is>
-  static consteval std::array<bool, column_count> compute_insert_flags(
-      std::index_sequence<Is...>) noexcept {
-    return {!column_meta<Is>::skip_on_insert...};
-  }
-
-  template <std::size_t... Is>
-  static consteval std::array<bool, column_count> compute_non_pk_flags(
-      std::index_sequence<Is...>) noexcept {
-    return {!column_meta<Is>::is_primary_key...};
-  }
-
-  static constexpr auto pk_flags =
-      compute_pk_flags(std::make_index_sequence<column_count>{});
-  static constexpr auto auto_flags =
-      compute_auto_flags(std::make_index_sequence<column_count>{});
-  static constexpr auto insert_flags =
-      compute_insert_flags(std::make_index_sequence<column_count>{});
-  static constexpr auto non_pk_flags =
-      compute_non_pk_flags(std::make_index_sequence<column_count>{});
+  static constexpr auto pk_flags = compute_flags<flag_kind::pk>();
+  static constexpr auto auto_flags = compute_flags<flag_kind::auto_inc>();
+  static constexpr auto insert_flags = compute_flags<flag_kind::insert>();
+  static constexpr auto non_pk_flags = compute_flags<flag_kind::non_pk>();
 
  public:
   static constexpr std::size_t primary_key_count = detail::count_flags(pk_flags);

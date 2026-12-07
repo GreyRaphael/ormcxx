@@ -432,16 +432,6 @@ template <entity_type T>
   return params;
 }
 
-template <entity_type T, typename ArgsTuple, std::size_t... Is>
-consteval bool pk_args_match_impl(std::index_sequence<Is...>) noexcept {
-  using meta_t = entity_meta<T>;
-  return (arg_matches_slot<
-              typename meta_t::template column_meta<
-                  meta_t::primary_key_indices[Is]>::value_type,
-              std::tuple_element_t<Is, ArgsTuple>>() &&
-          ...);
-}
-
 template <entity_type T, typename... PkArgs>
 consteval bool pk_args_match() noexcept {
   using meta_t = entity_meta<T>;
@@ -450,8 +440,14 @@ consteval bool pk_args_match() noexcept {
     return false;
   }
   else {
-    return pk_args_match_impl<T, std::tuple<PkArgs...>>(
-        std::make_index_sequence<sizeof...(PkArgs)>{});
+    using args_t = std::tuple<PkArgs...>;
+    return []<std::size_t... Is>(std::index_sequence<Is...>) consteval noexcept {
+      return (arg_matches_slot<
+                  typename meta_t::template column_meta<
+                      meta_t::primary_key_indices[Is]>::value_type,
+                  std::tuple_element_t<Is, args_t>>() &&
+              ...);
+    }(std::make_index_sequence<sizeof...(PkArgs)>{});
   }
 }
 
