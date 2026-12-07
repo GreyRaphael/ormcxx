@@ -34,40 +34,41 @@ enum class errc : std::uint16_t {
 };
 
 [[nodiscard]] constexpr std::string_view errc_name(errc code) noexcept {
+  using enum errc;
   switch (code) {
-    case errc::ok:
+    case ok:
       return "ok";
-    case errc::not_connected:
+    case not_connected:
       return "not_connected";
-    case errc::connection_failed:
+    case connection_failed:
       return "connection_failed";
-    case errc::invalid_argument:
+    case invalid_argument:
       return "invalid_argument";
-    case errc::invalid_sql:
+    case invalid_sql:
       return "invalid_sql";
-    case errc::prepare_failed:
+    case prepare_failed:
       return "prepare_failed";
-    case errc::bind_failed:
+    case bind_failed:
       return "bind_failed";
-    case errc::execute_failed:
+    case execute_failed:
       return "execute_failed";
-    case errc::fetch_failed:
+    case fetch_failed:
       return "fetch_failed";
-    case errc::type_conversion_failed:
+    case type_conversion_failed:
       return "type_conversion_failed";
-    case errc::column_count_mismatch:
+    case column_count_mismatch:
       return "column_count_mismatch";
-    case errc::buffer_limit_exceeded:
+    case buffer_limit_exceeded:
       return "buffer_limit_exceeded";
-    case errc::transaction_failed:
+    case transaction_failed:
       return "transaction_failed";
-    case errc::pool_exhausted:
+    case pool_exhausted:
       return "pool_exhausted";
-    case errc::pool_closed:
+    case pool_closed:
       return "pool_closed";
-    case errc::unsupported:
+    case unsupported:
       return "unsupported";
-    case errc::backend_error:
+    case backend_error:
       return "backend_error";
   }
   return "unknown_error";
@@ -84,15 +85,16 @@ struct error {
   [[nodiscard]] constexpr bool ok() const noexcept { return code == errc::ok; }
 
   [[nodiscard]] bool is_unique_violation() const noexcept {
+    using enum dialect_kind;
     if (sqlstate == "23505") {
       return true;
     }
-    if (!dialect || *dialect == dialect_kind::mysql) {
+    if (!dialect || *dialect == mysql) {
       if (native_code == 1062 || native_code == 1169) {
         return true;
       }
     }
-    if (!dialect || *dialect == dialect_kind::sqlite) {
+    if (!dialect || *dialect == sqlite) {
       if (native_code == 2067 || native_code == 1555) {
         return true;
       }
@@ -101,15 +103,16 @@ struct error {
   }
 
   [[nodiscard]] bool is_serialization_or_deadlock() const noexcept {
+    using enum dialect_kind;
     if (sqlstate == "40001" || sqlstate == "40P01") {
       return true;
     }
-    if (!dialect || *dialect == dialect_kind::mysql) {
+    if (!dialect || *dialect == mysql) {
       if (native_code == 1213 || native_code == 1205) {
         return true;
       }
     }
-    if (dialect && *dialect == dialect_kind::sqlite) {
+    if (dialect && *dialect == sqlite) {
       return native_code > 0 &&
              ((native_code & 0xFF) == 5 || (native_code & 0xFF) == 6);
     }
@@ -124,16 +127,17 @@ struct error {
   }
 
   [[nodiscard]] bool is_connection_error() const noexcept {
+    using enum dialect_kind;
     if (code == errc::not_connected || code == errc::connection_failed ||
         sqlstate.starts_with("08")) {
       return true;
     }
-    if (!dialect || *dialect == dialect_kind::postgresql) {
+    if (!dialect || *dialect == postgresql) {
       if (sqlstate == "57P01" || sqlstate == "57P02" || sqlstate == "57P03") {
         return true;
       }
     }
-    if (!dialect || *dialect == dialect_kind::mysql) {
+    if (!dialect || *dialect == mysql) {
       if (native_code == 2002 || native_code == 2003 || native_code == 2006 ||
           native_code == 2013) {
         return true;

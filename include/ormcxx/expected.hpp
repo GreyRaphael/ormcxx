@@ -55,17 +55,17 @@ class bad_expected_access : public bad_expected_access<void> {
 namespace detail {
 
 template <typename T>
-struct is_unexpected : std::false_type {};
+inline constexpr bool is_unexpected_raw_v = false;
 
 template <typename E>
-struct is_unexpected<unexpected<E>> : std::true_type {};
+inline constexpr bool is_unexpected_raw_v<unexpected<E>> = true;
 
 template <typename T>
 inline constexpr bool is_unexpected_v =
-    is_unexpected<std::remove_cvref_t<T>>::value;
+    is_unexpected_raw_v<std::remove_cvref_t<T>>;
 
 template <typename T>
-struct is_expected : std::false_type {};
+inline constexpr bool is_expected_raw_v = false;
 
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
 inline constexpr bool exceptions_enabled_v = true;
@@ -287,10 +287,11 @@ class expected;
 
 namespace detail {
 template <typename T, typename E>
-struct is_expected<expected<T, E>> : std::true_type {};
+inline constexpr bool is_expected_raw_v<expected<T, E>> = true;
 
 template <typename T>
-inline constexpr bool is_expected_v = is_expected<std::remove_cvref_t<T>>::value;
+inline constexpr bool is_expected_v =
+    is_expected_raw_v<std::remove_cvref_t<T>>;
 
 template <typename T>
 struct unwrap_expected_error {

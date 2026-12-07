@@ -40,16 +40,11 @@ struct text_value_base {
   [[nodiscard]] bool empty() const noexcept { return value.empty(); }
   [[nodiscard]] std::string_view view() const noexcept { return value; }
 
-  friend bool operator==(const Derived& a, const Derived& b) noexcept {
-    return a.value == b.value;
-  }
-
-  friend auto operator<=>(const Derived& a, const Derived& b) noexcept {
-    return a.value <=> b.value;
-  }
+  friend auto operator<=>(const text_value_base&,
+                          const text_value_base&) = default;
 };
 
-[[nodiscard]] inline bool parse_decimal_parts(
+[[nodiscard]] constexpr bool parse_decimal_parts(
     std::string_view sv, bool& neg, std::string_view& int_part,
     std::string_view& frac_part) noexcept {
   if (sv.empty()) {
@@ -101,7 +96,7 @@ struct text_value_base {
   return true;
 }
 
-[[nodiscard]] inline std::strong_ordering compare_decimal_strings(
+[[nodiscard]] constexpr std::strong_ordering compare_decimal_strings(
     std::string_view a, std::string_view b) noexcept {
   bool a_neg = false;
   bool b_neg = false;
@@ -180,32 +175,62 @@ struct decimal {
   [[nodiscard]] bool empty() const noexcept { return value.empty(); }
   [[nodiscard]] std::string_view view() const noexcept { return value; }
 
-  [[nodiscard]] bool is_valid() const noexcept {
+  [[nodiscard]] constexpr bool is_valid() const noexcept {
     bool neg = false;
     std::string_view int_part{};
     std::string_view frac_part{};
     return detail::parse_decimal_parts(value, neg, int_part, frac_part);
   }
 
-  friend bool operator==(const decimal& a, const decimal& b) noexcept {
+  friend constexpr bool operator==(const decimal& a,
+                                   const decimal& b) noexcept {
     return detail::compare_decimal_strings(a.value, b.value) ==
            std::strong_ordering::equal;
   }
 
-  friend std::strong_ordering operator<=>(const decimal& a,
-                                          const decimal& b) noexcept {
+  friend constexpr std::strong_ordering operator<=>(const decimal& a,
+                                                    const decimal& b) noexcept {
     return detail::compare_decimal_strings(a.value, b.value);
   }
 };
 
-template <typename T>
-struct is_optional : std::false_type {};
+namespace detail {
 
 template <typename T>
-struct is_optional<std::optional<T>> : std::true_type {};
+inline constexpr bool is_optional_raw_v = false;
 
 template <typename T>
-inline constexpr bool is_optional_v = is_optional<std::remove_cvref_t<T>>::value;
+inline constexpr bool is_optional_raw_v<std::optional<T>> = true;
+
+template <typename T>
+inline constexpr bool is_decimal_raw_v = false;
+
+template <int Precision, int Scale>
+inline constexpr bool is_decimal_raw_v<decimal<Precision, Scale>> = true;
+
+template <typename T>
+inline constexpr bool is_char_array_raw_v = false;
+
+template <std::size_t N>
+  requires(N > 0)
+inline constexpr bool is_char_array_raw_v<std::array<char, N>> = true;
+
+template <typename T>
+inline constexpr bool is_c_char_array_raw_v = false;
+
+template <std::size_t N>
+  requires(N > 0)
+inline constexpr bool is_c_char_array_raw_v<char[N]> = true;
+
+template <std::size_t N>
+  requires(N > 0)
+inline constexpr bool is_c_char_array_raw_v<const char[N]> = true;
+
+}  // namespace detail
+
+template <typename T>
+inline constexpr bool is_optional_v =
+    detail::is_optional_raw_v<std::remove_cvref_t<T>>;
 
 template <typename T>
 struct unwrap_optional {
@@ -221,103 +246,41 @@ template <typename T>
 using unwrap_optional_t = typename unwrap_optional<std::remove_cvref_t<T>>::type;
 
 template <typename T>
-struct is_decimal : std::false_type {};
-
-template <int Precision, int Scale>
-struct is_decimal<decimal<Precision, Scale>> : std::true_type {};
+inline constexpr bool is_decimal_v =
+    detail::is_decimal_raw_v<std::remove_cvref_t<T>>;
 
 template <typename T>
-inline constexpr bool is_decimal_v = is_decimal<std::remove_cvref_t<T>>::value;
-
-template <typename T>
-struct is_db_text : std::false_type {};
-
-template <>
-struct is_db_text<date> : std::true_type {};
-
-template <>
-struct is_db_text<time> : std::true_type {};
-
-template <>
-struct is_db_text<datetime> : std::true_type {};
-
-template <>
-struct is_db_text<timestamp> : std::true_type {};
-
-template <int Precision, int Scale>
-struct is_db_text<decimal<Precision, Scale>> : std::true_type {};
-
-template <typename T>
-inline constexpr bool is_db_text_v = is_db_text<std::remove_cvref_t<T>>::value;
-
-template <typename T>
-struct is_chrono_date : std::false_type {};
-
-template <>
-struct is_chrono_date<std::chrono::year_month_day> : std::true_type {};
-
-template <>
-struct is_chrono_date<std::chrono::sys_days> : std::true_type {};
+inline constexpr bool is_db_text_v =
+    std::same_as<std::remove_cvref_t<T>, date> ||
+    std::same_as<std::remove_cvref_t<T>, time> ||
+    std::same_as<std::remove_cvref_t<T>, datetime> ||
+    std::same_as<std::remove_cvref_t<T>, timestamp> || is_decimal_v<T>;
 
 template <typename T>
 inline constexpr bool is_chrono_date_v =
-    is_chrono_date<std::remove_cvref_t<T>>::value;
-
-template <typename T>
-struct is_chrono_timestamp : std::false_type {};
-
-template <>
-struct is_chrono_timestamp<std::chrono::sys_seconds> : std::true_type {};
-
-template <>
-struct is_chrono_timestamp<std::chrono::sys_time<std::chrono::milliseconds>>
-    : std::true_type {};
-
-template <>
-struct is_chrono_timestamp<std::chrono::sys_time<std::chrono::microseconds>>
-    : std::true_type {};
+    std::same_as<std::remove_cvref_t<T>, std::chrono::year_month_day> ||
+    std::same_as<std::remove_cvref_t<T>, std::chrono::sys_days>;
 
 template <typename T>
 inline constexpr bool is_chrono_timestamp_v =
-    is_chrono_timestamp<std::remove_cvref_t<T>>::value;
+    std::same_as<std::remove_cvref_t<T>, std::chrono::sys_seconds> ||
+    std::same_as<std::remove_cvref_t<T>,
+                 std::chrono::sys_time<std::chrono::milliseconds>> ||
+    std::same_as<std::remove_cvref_t<T>,
+                 std::chrono::sys_time<std::chrono::microseconds>>;
 
 template <typename T>
-struct is_blob : std::false_type {};
-
-template <>
-struct is_blob<blob> : std::true_type {};
-
-template <>
-struct is_blob<std::vector<char>> : std::true_type {};
-
-template <typename T>
-inline constexpr bool is_blob_v = is_blob<std::remove_cvref_t<T>>::value;
-
-template <typename T>
-struct is_char_array : std::false_type {};
-
-template <std::size_t N>
-  requires(N > 0)
-struct is_char_array<std::array<char, N>> : std::true_type {};
+inline constexpr bool is_blob_v =
+    std::same_as<std::remove_cvref_t<T>, blob> ||
+    std::same_as<std::remove_cvref_t<T>, std::vector<char>>;
 
 template <typename T>
 inline constexpr bool is_char_array_v =
-    is_char_array<std::remove_cvref_t<T>>::value;
-
-template <typename T>
-struct is_c_char_array : std::false_type {};
-
-template <std::size_t N>
-  requires(N > 0)
-struct is_c_char_array<char[N]> : std::true_type {};
-
-template <std::size_t N>
-  requires(N > 0)
-struct is_c_char_array<const char[N]> : std::true_type {};
+    detail::is_char_array_raw_v<std::remove_cvref_t<T>>;
 
 template <typename T>
 inline constexpr bool is_c_char_array_v =
-    is_c_char_array<std::remove_cvref_t<T>>::value;
+    detail::is_c_char_array_raw_v<std::remove_cvref_t<T>>;
 
 template <typename T>
 concept orm_integral =
@@ -366,11 +329,11 @@ concept sql_bind_value =
 namespace detail {
 
 template <typename T>
-struct is_sql_row_tuple : std::false_type {};
+inline constexpr bool is_sql_row_tuple_v = false;
 
 template <typename... Ts>
-struct is_sql_row_tuple<std::tuple<Ts...>>
-    : std::bool_constant<((sql_scalar<Ts> || refl::reflectable<Ts>)&&...)> {};
+inline constexpr bool is_sql_row_tuple_v<std::tuple<Ts...>> =
+    ((sql_scalar<Ts> || refl::reflectable<Ts>) && ...);
 
 }  // namespace detail
 
@@ -378,7 +341,7 @@ template <typename T>
 concept sql_row_tuple =
     refl::tuple_type<T> &&
     (std::tuple_size_v<std::remove_cvref_t<T>> > 0) &&
-    detail::is_sql_row_tuple<std::remove_cvref_t<T>>::value;
+    detail::is_sql_row_tuple_v<std::remove_cvref_t<T>>;
 
 using sql_value = std::variant<
     std::monostate,
@@ -391,13 +354,13 @@ using sql_value = std::variant<
 
 namespace detail {
 
-[[nodiscard]] inline std::size_t bounded_cstr_len(const char* data,
-                                                  std::size_t max_len) noexcept {
+[[nodiscard]] constexpr std::size_t bounded_cstr_len(
+    const char* data, std::size_t max_len) noexcept {
   if (!data) {
     return 0;
   }
-  const char* pos = std::find(data, data + max_len, '\0');
-  return static_cast<std::size_t>(pos - data);
+  const auto pos = std::string_view(data, max_len).find('\0');
+  return pos == std::string_view::npos ? max_len : pos;
 }
 
 [[nodiscard]] inline std::string format_iso_date(
@@ -674,8 +637,8 @@ template <sql_bind_value T>
   }
   else if constexpr (std::same_as<U, std::vector<char>>) {
     blob out(val.size());
-    std::transform(val.begin(), val.end(), out.begin(),
-                   [](char c) { return static_cast<std::byte>(c); });
+    std::ranges::transform(val, out.begin(),
+                           [](char c) { return static_cast<std::byte>(c); });
     return out;
   }
   else if constexpr (std::same_as<U, std::span<const std::byte>> ||

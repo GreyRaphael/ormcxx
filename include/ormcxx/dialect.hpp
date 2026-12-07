@@ -17,7 +17,8 @@ namespace ormcxx {
 
 [[nodiscard]] constexpr bool uses_dollar_placeholders(
     dialect_kind d) noexcept {
-  return d == dialect_kind::postgresql || d == dialect_kind::duckdb;
+  using enum dialect_kind;
+  return d == postgresql || d == duckdb;
 }
 
 [[nodiscard]] inline std::string quote_ident(dialect_kind d,
@@ -81,6 +82,7 @@ namespace detail {
 }
 
 template <typename Num>
+  requires(std::integral<Num> || std::floating_point<Num>)
 [[nodiscard]] inline expected<Num, error> parse_strict_number(
     std::string_view sv, const char* msg) {
   Num val{};
@@ -94,6 +96,7 @@ template <typename Num>
 }
 
 template <typename Num>
+  requires(std::integral<Num> || std::floating_point<Num>)
 [[nodiscard]] inline std::string format_number(Num v) {
   char buf[64];
   auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
@@ -121,13 +124,14 @@ template <typename Num>
   return 0;
 }
 
-template <typename IntT>
+template <std::integral IntT>
 [[nodiscard]] inline std::string integral_sql_type(dialect_kind d,
                                                    bool is_auto_inc) {
-  if (d == dialect_kind::sqlite) {
+  using enum dialect_kind;
+  if (d == sqlite) {
     return "INTEGER";
   }
-  if (d == dialect_kind::duckdb) {
+  if (d == duckdb) {
     if constexpr (std::same_as<IntT, char> ||
                   std::same_as<IntT, signed char> ||
                   std::same_as<IntT, std::int8_t>) {
@@ -149,20 +153,20 @@ template <typename IntT>
   }
   if constexpr (std::same_as<IntT, char> || std::same_as<IntT, signed char> ||
                 std::same_as<IntT, std::int8_t>) {
-    if (d == dialect_kind::mysql) {
+    if (d == mysql) {
       return "TINYINT";
     }
     return is_auto_inc ? "SERIAL" : "SMALLINT";
   }
   else if constexpr (std::same_as<IntT, unsigned char> ||
                      std::same_as<IntT, std::uint8_t>) {
-    if (d == dialect_kind::mysql) {
+    if (d == mysql) {
       return "TINYINT UNSIGNED";
     }
     return is_auto_inc ? "SERIAL" : "SMALLINT";
   }
   else if constexpr (sizeof(IntT) == 2) {
-    if (d == dialect_kind::mysql) {
+    if (d == mysql) {
       return std::is_unsigned_v<IntT> ? "SMALLINT UNSIGNED" : "SMALLINT";
     }
     if (is_auto_inc) {
@@ -171,7 +175,7 @@ template <typename IntT>
     return std::is_unsigned_v<IntT> ? "INTEGER" : "SMALLINT";
   }
   else if constexpr (sizeof(IntT) == 4) {
-    if (d == dialect_kind::mysql) {
+    if (d == mysql) {
       return std::is_unsigned_v<IntT> ? "INT UNSIGNED" : "INT";
     }
     if constexpr (std::is_unsigned_v<IntT>) {
@@ -182,7 +186,7 @@ template <typename IntT>
     }
   }
   else {
-    if (d == dialect_kind::mysql) {
+    if (d == mysql) {
       return std::is_unsigned_v<IntT> ? "BIGINT UNSIGNED" : "BIGINT";
     }
     return is_auto_inc ? "BIGSERIAL" : "BIGINT";
@@ -303,6 +307,7 @@ template <typename FieldT>
                                                std::size_t varchar_len = 0,
                                                bool is_key_or_unique = false,
                                                bool is_auto_inc = false) {
+  using enum dialect_kind;
   using U = unwrap_optional_t<FieldT>;
 
   if (varchar_len > 0) {
@@ -313,10 +318,7 @@ template <typename FieldT>
   }
 
   if constexpr (std::same_as<U, bool>) {
-    if (d == dialect_kind::sqlite) {
-      return "INTEGER";
-    }
-    return "BOOLEAN";
+    return (d == sqlite) ? "INTEGER" : "BOOLEAN";
   }
   else if constexpr (std::is_enum_v<U>) {
     return detail::integral_sql_type<std::underlying_type_t<U>>(d, is_auto_inc);
@@ -325,28 +327,25 @@ template <typename FieldT>
     return detail::integral_sql_type<U>(d, is_auto_inc);
   }
   else if constexpr (std::same_as<U, float>) {
-    if (d == dialect_kind::mysql) {
-      return "FLOAT";
-    }
-    return "REAL";
+    return (d == mysql) ? "FLOAT" : "REAL";
   }
   else if constexpr (std::same_as<U, double>) {
-    if (d == dialect_kind::sqlite) {
-      return "REAL";
-    }
-    if (d == dialect_kind::mysql || d == dialect_kind::duckdb) {
-      return "DOUBLE";
+    switch (d) {
+      case sqlite:
+        return "REAL";
+      case mysql:
+      case duckdb:
+        return "DOUBLE";
+      case postgresql:
+        break;
     }
     return "DOUBLE PRECISION";
   }
   else if constexpr (std::same_as<U, std::string>) {
-    if (d == dialect_kind::mysql && is_key_or_unique) {
+    if (d == mysql && is_key_or_unique) {
       return "VARCHAR(255)";
     }
-    if (d == dialect_kind::duckdb) {
-      return "VARCHAR";
-    }
-    return "TEXT";
+    return (d == duckdb) ? "VARCHAR" : "TEXT";
   }
   else if constexpr (is_char_array_v<U>) {
     std::string s = "VARCHAR(";
@@ -355,19 +354,19 @@ template <typename FieldT>
     return s;
   }
   else if constexpr (is_blob_v<U>) {
-    return (d == dialect_kind::postgresql) ? "BYTEA" : "BLOB";
+    return (d == postgresql) ? "BYTEA" : "BLOB";
   }
   else if constexpr (std::same_as<U, date> || is_chrono_date_v<U>) {
-    return (d == dialect_kind::sqlite) ? "TEXT" : "DATE";
+    return (d == sqlite) ? "TEXT" : "DATE";
   }
   else if constexpr (std::same_as<U, time>) {
-    return (d == dialect_kind::sqlite) ? "TEXT" : "TIME";
+    return (d == sqlite) ? "TEXT" : "TIME";
   }
   else if constexpr (std::same_as<U, datetime> || is_chrono_timestamp_v<U>) {
-    if (d == dialect_kind::sqlite) {
+    if (d == sqlite) {
       return "TEXT";
     }
-    if (d == dialect_kind::mysql) {
+    if (d == mysql) {
       if constexpr (std::same_as<
                         U, std::chrono::sys_time<std::chrono::milliseconds>>) {
         return "DATETIME(3)";
@@ -381,11 +380,10 @@ template <typename FieldT>
     return "TIMESTAMP";
   }
   else if constexpr (std::same_as<U, timestamp>) {
-    return (d == dialect_kind::sqlite) ? "TEXT" : "TIMESTAMP";
+    return (d == sqlite) ? "TEXT" : "TIMESTAMP";
   }
   else if constexpr (is_decimal_v<U>) {
-    std::string s =
-        (d == dialect_kind::postgresql) ? "NUMERIC(" : "DECIMAL(";
+    std::string s = (d == postgresql) ? "NUMERIC(" : "DECIMAL(";
     append_uint(s, static_cast<std::size_t>(U::precision));
     s.push_back(',');
     append_uint(s, static_cast<std::size_t>(U::scale));

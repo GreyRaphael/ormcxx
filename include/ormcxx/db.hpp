@@ -269,8 +269,8 @@ template <row_reader Reader, typename FieldT>
       return unexpected<error>(std::move(v).error());
     }
     out.resize(v->size());
-    std::transform(v->begin(), v->end(), out.begin(),
-                   [](std::byte b) { return static_cast<char>(b); });
+    std::ranges::transform(*v, out.begin(),
+                           [](std::byte b) { return static_cast<char>(b); });
     return {};
   }
   else {

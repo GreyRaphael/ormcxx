@@ -473,11 +473,41 @@ TEST_CASE("expected and error behavior") {
   static_assert(constexpr_check == 16);
 }
 
+template <typename A, typename B>
+concept can_compare_eq = requires(const A& a, const B& b) { a == b; };
+
 TEST_CASE("sql_types and to_sql_value conversions") {
   ormcxx::date d1{"2026-12-06"};
   ormcxx::date d2{std::string("2026-12-07")};
   CHECK(d1 < d2);
+  CHECK(d1 <= d2);
+  CHECK(d2 > d1);
+  CHECK(d2 >= d1);
+  CHECK(d1 != d2);
+  CHECK(d1 == ormcxx::date{"2026-12-06"});
+  CHECK(d1 == "2026-12-06");
   CHECK(d1.view() == "2026-12-06");
+  static_assert(can_compare_eq<ormcxx::date, ormcxx::date>);
+  static_assert(!can_compare_eq<ormcxx::date, ormcxx::time>);
+
+  constexpr auto constexpr_dec_parts_ok = []() {
+    bool neg = false;
+    std::string_view int_p{};
+    std::string_view frac_p{};
+    return ormcxx::detail::parse_decimal_parts("-0042.500", neg, int_p,
+                                               frac_p) &&
+           neg && int_p == "42" && frac_p == "5";
+  }();
+  static_assert(constexpr_dec_parts_ok);
+  static_assert(
+      ormcxx::detail::compare_decimal_strings("10.0", "10.00") ==
+      std::strong_ordering::equal);
+  static_assert(
+      ormcxx::detail::compare_decimal_strings("-10.0", "-20.0") ==
+      std::strong_ordering::greater);
+  static_assert(ormcxx::detail::bounded_cstr_len("ABCD", 4) == 4);
+  static_assert(ormcxx::detail::bounded_cstr_len("XY\0ZZ", 5) == 2);
+  static_assert(ormcxx::detail::bounded_cstr_len(nullptr, 5) == 0);
 
   ormcxx::decimal<10, 2> dec{"123.45"};
   CHECK(dec == ormcxx::decimal<10, 2>(std::string_view("123.45")));
