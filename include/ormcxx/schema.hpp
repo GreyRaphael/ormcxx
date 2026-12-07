@@ -207,6 +207,8 @@ struct entity_meta {
             (!is_nullable && orm_integral<unwrap_optional_t<value_type>> &&
              !std::is_enum_v<unwrap_optional_t<value_type>>),
         "auto_increment field must be a non-optional integer type");
+    static_assert(!is_auto_increment || !has_default,
+                  "auto_increment field cannot also specify default_val");
     static_assert(
         !field_info::template has_attr<not_null_t> || !is_nullable,
         "std::optional field cannot be marked ormcxx::not_null");

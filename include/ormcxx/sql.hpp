@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -58,6 +59,15 @@ struct sort_term {
   bool descending{false};
 };
 
+namespace detail {
+
+struct col_ref {
+  std::string_view table{};
+  std::string_view name{};
+};
+
+}  // namespace detail
+
 template <typename OwnerT>
 struct typed_sort_term {
   using owner_type = OwnerT;
@@ -91,18 +101,6 @@ struct expr {
     return e;
   }
 
-  static expr make_param(sql_value val) {
-    expr e;
-    e.tokens.push_back(token{token_kind::param, {}, {}, std::move(val)});
-    return e;
-  }
-
-  static expr make_deferred_param() {
-    expr e;
-    e.tokens.push_back(token{token_kind::param, {}, {}, std::nullopt});
-    return e;
-  }
-
   void append(const expr& other) {
     tokens.insert(tokens.end(), other.tokens.begin(), other.tokens.end());
   }
@@ -120,39 +118,8 @@ struct expr {
     tokens.push_back(token{token_kind::param, {}, {}, std::move(val)});
   }
 
-  [[nodiscard]] expected<void, error> render(
-      std::string& out, std::vector<sql_value>& params, dialect_kind d,
-      std::size_t& param_index, const std::vector<sql_value>& extra_args,
-      std::size_t& extra_pos, bool qualify_ident = true) const {
-    for (const auto& tok : tokens) {
-      switch (tok.kind) {
-        case token_kind::raw:
-          out.append(tok.text);
-          break;
-        case token_kind::ident:
-          if (qualify_ident && !tok.text.empty()) {
-            out.append(quote_qualified_ident(d, tok.text, tok.ident_col));
-          }
-          else {
-            out.append(quote_ident(d, tok.ident_col));
-          }
-          break;
-        case token_kind::param:
-          append_placeholder(out, d, ++param_index);
-          if (tok.value.has_value()) {
-            params.push_back(*tok.value);
-          }
-          else {
-            if (extra_pos >= extra_args.size()) {
-              return make_error(errc::invalid_argument,
-                                "too few arguments bound to parameterized query");
-            }
-            params.push_back(extra_args[extra_pos++]);
-          }
-          break;
-      }
-    }
-    return {};
+  void append_deferred_param() {
+    tokens.push_back(token{token_kind::param, {}, {}, std::nullopt});
   }
 
   void render_template(std::string& out,
@@ -240,8 +207,32 @@ template <typename T1, typename T2>
 using tuple_cat_t =
     decltype(std::tuple_cat(std::declval<T1>(), std::declval<T2>()));
 
-template <typename Tables = table_list<>, typename Params = std::tuple<>>
-struct typed_expr_holder;
+[[nodiscard]] inline expected<std::vector<sql_value>, error>
+bind_slots_from_args(std::span<const std::optional<sql_value>> slots,
+                     std::span<const sql_value> extra_args,
+                     const char* too_few_msg =
+                         "too few arguments bound to parameterized query",
+                     const char* too_many_msg =
+                         "too many arguments bound to parameterized query") {
+  std::vector<sql_value> params;
+  params.reserve(slots.size());
+  std::size_t extra_pos = 0;
+  for (const auto& slot : slots) {
+    if (slot.has_value()) {
+      params.push_back(*slot);
+    }
+    else {
+      if (extra_pos >= extra_args.size()) {
+        return make_error(errc::invalid_argument, too_few_msg);
+      }
+      params.push_back(extra_args[extra_pos++]);
+    }
+  }
+  if (extra_pos != extra_args.size()) {
+    return make_error(errc::invalid_argument, too_many_msg);
+  }
+  return params;
+}
 
 template <typename ColValueT, typename ArgT>
 consteval bool is_sql_comparable_scalar() noexcept {
@@ -470,7 +461,7 @@ struct is_typed_expr : std::false_type {};
   e.append_raw("(");
   e.append_ident(lhs_table, lhs_col);
   e.append_raw(std::string(op));
-  e.tokens.push_back(expr::token{expr::token_kind::param, {}, {}, std::nullopt});
+  e.append_deferred_param();
   e.append_raw(")");
   return e;
 }
@@ -495,6 +486,17 @@ template <sql_bind_value Val>
   e.append_param(to_sql_value(val));
   e.append_raw(")");
   return e;
+}
+
+template <typename Val>
+inline void append_bound_or_deferred(expr& e, const Val& val) {
+  using Raw = std::remove_cvref_t<Val>;
+  if constexpr (std::same_as<Raw, param_t> || is_arg_marker_v<Raw>) {
+    e.append_deferred_param();
+  }
+  else {
+    e.append_param(to_sql_value(val));
+  }
 }
 
 [[nodiscard]] inline expr make_col_cmp_expr(std::string_view t1,
@@ -640,22 +642,45 @@ struct column {
     return {detail::make_cmp_expr(table, name, " LIKE ", ormcxx::param)};
   }
 
+  [[nodiscard]] typed_expr<table_list<OwnerT>, std::tuple<>> not_like(
+      std::string_view pattern) const
+    requires detail::is_string_column_v<ValueT>
+  {
+    return {detail::make_cmp_expr(table, name, " NOT LIKE ", pattern)};
+  }
+
+  [[nodiscard]] typed_expr<table_list<OwnerT>, std::tuple<std::string>> not_like(
+      param_t) const
+    requires detail::is_string_column_v<ValueT>
+  {
+    return {detail::make_cmp_expr(table, name, " NOT LIKE ", ormcxx::param)};
+  }
+
+  template <sql_bind_value ValT>
+    requires detail::sql_comparable<ValueT, ValT>
+  [[nodiscard]] typed_expr<table_list<OwnerT>,
+                           std::tuple<std::remove_cvref_t<ValT>>>
+  not_like(arg_t<ValT>) const
+    requires detail::is_string_column_v<ValueT>
+  {
+    return {detail::make_cmp_expr(table, name, " NOT LIKE ", ormcxx::param)};
+  }
+
   template <typename L, typename R>
     requires detail::sql_comparable<ValueT, L> &&
-             detail::sql_comparable<ValueT, R> &&
-             (!std::same_as<std::remove_cvref_t<L>, param_t>) &&
-             (!std::same_as<std::remove_cvref_t<R>, param_t>) &&
-             (!detail::is_arg_marker_v<L>) &&
-             (!detail::is_arg_marker_v<R>)
-  [[nodiscard]] typed_expr<table_list<OwnerT>, std::tuple<>> between(
-      const L& low, const R& high) const {
+             detail::sql_comparable<ValueT, R>
+  [[nodiscard]] typed_expr<
+      table_list<OwnerT>,
+      detail::tuple_cat_t<detail::deferred_param_tuple_t<ValueT, L>,
+                          detail::deferred_param_tuple_t<ValueT, R>>>
+  between(const L& low, const R& high) const {
     expr e;
     e.append_raw("(");
     e.append_ident(table, name);
     e.append_raw(" BETWEEN ");
-    e.append_param(to_sql_value(low));
+    detail::append_bound_or_deferred(e, low);
     e.append_raw(" AND ");
-    e.append_param(to_sql_value(high));
+    detail::append_bound_or_deferred(e, high);
     e.append_raw(")");
     return {std::move(e)};
   }
@@ -983,7 +1008,7 @@ struct is_typed_sort_term<typed_sort_term<OwnerT>> : std::true_type {};
   e.append_raw("(");
   e.append(proj);
   e.append_raw(std::string(op));
-  e.tokens.push_back(expr::token{expr::token_kind::param, {}, {}, std::nullopt});
+  e.append_deferred_param();
   e.append_raw(")");
   return e;
 }
@@ -1659,8 +1684,8 @@ class select_query {
                                             Tables> &&
               ...))
   select_query& group_by(column<Owner, ValueT> first, Rest... rest) & {
-    group_by_.push_back({first.table, first.name, false});
-    (group_by_.push_back({rest.table, rest.name, false}), ...);
+    group_by_.push_back({first.table, first.name});
+    (group_by_.push_back({rest.table, rest.name}), ...);
     return *this;
   }
 
@@ -2011,18 +2036,41 @@ class select_query {
              detail::single_tuple_element<RowT>::is_single &&
              detail::table_list_is_subset_v<ProjTables, Tables> &&
              matching_params<params_type, Args...>)
-  [[nodiscard]] expected<typename detail::single_tuple_element<RowT>::type,
-                         error>
-  scalar(const Args&... args) const {
+  [[nodiscard]] expected<
+      std::optional<typename detail::single_tuple_element<RowT>::type>, error>
+  scalar_opt(const Args&... args) const {
     using scalar_t = typename detail::single_tuple_element<RowT>::type;
-    auto rows = all(args...);
+    select_query copy = *this;
+    if (!copy.limit_.has_value() || *copy.limit_ > 1) {
+      copy.limit_ = 1;
+    }
+    auto rows = copy.all(args...);
     if (!rows) {
       return unexpected<error>(std::move(rows).error());
     }
     if (rows->empty()) {
+      return std::optional<scalar_t>{std::nullopt};
+    }
+    return std::optional<scalar_t>{std::get<0>(std::move(rows->front()))};
+  }
+
+  template <sql_bind_value... Args>
+    requires(!std::same_as<DB, standalone_runner> &&
+             detail::single_tuple_element<RowT>::is_single &&
+             detail::table_list_is_subset_v<ProjTables, Tables> &&
+             matching_params<params_type, Args...>)
+  [[nodiscard]] expected<typename detail::single_tuple_element<RowT>::type,
+                         error>
+  scalar(const Args&... args) const {
+    using scalar_t = typename detail::single_tuple_element<RowT>::type;
+    auto opt = scalar_opt(args...);
+    if (!opt) {
+      return unexpected<error>(std::move(opt).error());
+    }
+    if (!opt->has_value()) {
       return scalar_t{};
     }
-    return std::get<0>(std::move(rows->front()));
+    return std::move(**opt);
   }
 
  private:
@@ -2057,7 +2105,7 @@ class select_query {
             typename NextHP>
   [[nodiscard]] auto rebuild(std::vector<expr> projections,
                              std::vector<join_clause> joins, expr where,
-                             std::vector<sort_term> group_by, expr having,
+                             std::vector<detail::col_ref> group_by, expr having,
                              std::vector<sort_term> order_by,
                              std::optional<std::uint64_t> limit,
                              std::optional<std::uint64_t> offset) const {
@@ -2075,132 +2123,40 @@ class select_query {
   }
 
   [[nodiscard]] expected<built_sql, error> build_select_impl(
-      dialect_kind d, const std::vector<sql_value>& extra_args) const {
-    built_sql out;
-    std::size_t param_index = 0;
-    std::size_t extra_pos = 0;
-
-    out.sql.append("SELECT ");
-    if (projections_.empty()) {
-      using meta_t = entity_meta<T>;
-      const auto table = meta_t::table_name();
-      for (std::size_t i = 0; i < meta_t::column_count; ++i) {
-        if (i > 0) {
-          out.sql.append(", ");
-        }
-        out.sql.append(
-            quote_qualified_ident(d, table, meta_t::column_names[i]));
-      }
+      dialect_kind d, std::span<const sql_value> extra_args) const {
+    auto tmpl = build_template(d);
+    if (!tmpl) {
+      return unexpected<error>(std::move(tmpl).error());
     }
-    else {
-      for (std::size_t i = 0; i < projections_.size(); ++i) {
-        if (i > 0) {
-          out.sql.append(", ");
-        }
-        auto r = projections_[i].render(out.sql, out.params, d, param_index,
-                                        extra_args, extra_pos);
-        if (!r) {
-          return unexpected<error>(std::move(r).error());
-        }
-      }
+    auto params = detail::bind_slots_from_args(tmpl->slots, extra_args);
+    if (!params) {
+      return unexpected<error>(std::move(params).error());
     }
-
-    auto body_res = append_from_and_clauses(out.sql, out.params, d, param_index,
-                                            extra_args, extra_pos, true);
-    if (!body_res) {
-      return unexpected<error>(std::move(body_res).error());
-    }
-
-    if (extra_pos != extra_args.size()) {
-      return make_error(errc::invalid_argument,
-                        "too many arguments bound to parameterized query");
-    }
-    return out;
+    return built_sql{std::move(tmpl->sql), std::move(*params)};
   }
 
   [[nodiscard]] expected<built_sql, error> build_count_impl(
-      dialect_kind d, const std::vector<sql_value>& extra_args) const {
-    built_sql out;
+      dialect_kind d, std::span<const sql_value> extra_args) const {
+    prepared_template tmpl;
     std::size_t param_index = 0;
-    std::size_t extra_pos = 0;
 
     if (group_by_.empty()) {
-      out.sql.append("SELECT COUNT(*)");
-      auto body_res = append_from_and_clauses(
-          out.sql, out.params, d, param_index, extra_args, extra_pos, false);
-      if (!body_res) {
-        return unexpected<error>(std::move(body_res).error());
-      }
+      tmpl.sql.append("SELECT COUNT(*)");
+      append_from_and_clauses_template(tmpl.sql, tmpl.slots, d, param_index,
+                                       false);
     }
     else {
-      out.sql.append("SELECT COUNT(*) FROM (SELECT 1");
-      auto body_res = append_from_and_clauses(
-          out.sql, out.params, d, param_index, extra_args, extra_pos, false);
-      if (!body_res) {
-        return unexpected<error>(std::move(body_res).error());
-      }
-      out.sql.append(") AS ").append(quote_ident(d, "_ormcxx_cnt"));
+      tmpl.sql.append("SELECT COUNT(*) FROM (SELECT 1");
+      append_from_and_clauses_template(tmpl.sql, tmpl.slots, d, param_index,
+                                       false);
+      tmpl.sql.append(") AS ").append(quote_ident(d, "_ormcxx_cnt"));
     }
 
-    if (extra_pos != extra_args.size()) {
-      return make_error(errc::invalid_argument,
-                        "too many arguments bound to parameterized query");
+    auto params = detail::bind_slots_from_args(tmpl.slots, extra_args);
+    if (!params) {
+      return unexpected<error>(std::move(params).error());
     }
-    return out;
-  }
-
-  [[nodiscard]] expected<void, error> append_from_and_clauses(
-      std::string& sql, std::vector<sql_value>& params, dialect_kind d,
-      std::size_t& param_index, const std::vector<sql_value>& extra_args,
-      std::size_t& extra_pos, bool include_order_limit) const {
-    sql.append(" FROM ").append(quote_ident(d, entity_meta<T>::table_name()));
-
-    for (const auto& j : joins_) {
-      sql.push_back(' ');
-      sql.append(j.kind);
-      sql.push_back(' ');
-      sql.append(quote_ident(d, j.table));
-      sql.append(" ON ");
-      auto r = j.on.render(sql, params, d, param_index, extra_args, extra_pos);
-      if (!r) {
-        return r;
-      }
-    }
-
-    if (!where_.empty()) {
-      sql.append(" WHERE ");
-      auto r =
-          where_.render(sql, params, d, param_index, extra_args, extra_pos);
-      if (!r) {
-        return r;
-      }
-    }
-
-    if (!group_by_.empty()) {
-      sql.append(" GROUP BY ");
-      for (std::size_t i = 0; i < group_by_.size(); ++i) {
-        if (i > 0) {
-          sql.append(", ");
-        }
-        sql.append(
-            quote_qualified_ident(d, group_by_[i].table, group_by_[i].name));
-      }
-    }
-
-    if (!having_.empty()) {
-      sql.append(" HAVING ");
-      auto r =
-          having_.render(sql, params, d, param_index, extra_args, extra_pos);
-      if (!r) {
-        return r;
-      }
-    }
-
-    if (include_order_limit) {
-      append_order_and_limit(sql, d);
-    }
-
-    return {};
+    return built_sql{std::move(tmpl.sql), std::move(*params)};
   }
 
   void append_from_and_clauses_template(
@@ -2258,12 +2214,20 @@ class select_query {
 
     if (limit_.has_value()) {
       sql.append(" LIMIT ");
-      append_uint(sql, static_cast<std::size_t>(*limit_));
+      append_u64(sql, *limit_);
+    }
+    else if (offset_.has_value()) {
+      if (d == dialect_kind::sqlite) {
+        sql.append(" LIMIT -1");
+      }
+      else if (d == dialect_kind::mysql) {
+        sql.append(" LIMIT 18446744073709551615");
+      }
     }
 
     if (offset_.has_value()) {
       sql.append(" OFFSET ");
-      append_uint(sql, static_cast<std::size_t>(*offset_));
+      append_u64(sql, *offset_);
     }
   }
 
@@ -2271,7 +2235,7 @@ class select_query {
   std::vector<expr> projections_{};
   std::vector<join_clause> joins_{};
   expr where_{};
-  std::vector<sort_term> group_by_{};
+  std::vector<detail::col_ref> group_by_{};
   expr having_{};
   std::vector<sort_term> order_by_{};
   std::optional<std::uint64_t> limit_{};
@@ -2324,47 +2288,21 @@ class update_where_stage {
     requires matching_params<Params, Args...>
   [[nodiscard]] expected<built_sql, error> to_sql(dialect_kind d,
                                                   const Args&... args) const {
-    if (sets_.empty()) {
-      return make_error(errc::invalid_sql,
-                        "update query requires at least one set() clause");
+    auto tmpl = build_template(d);
+    if (!tmpl) {
+      return unexpected<error>(std::move(tmpl).error());
     }
     std::vector<sql_value> extra_args;
     extra_args.reserve(sizeof...(Args));
     (extra_args.push_back(to_sql_value(args)), ...);
-
-    built_sql out;
-    std::size_t param_index = 0;
-    std::size_t extra_pos = 0;
-
-    out.sql.append("UPDATE ")
-        .append(quote_ident(d, entity_meta<T>::table_name()))
-        .append(" SET ");
-
-    for (std::size_t i = 0; i < sets_.size(); ++i) {
-      if (i > 0) {
-        out.sql.append(", ");
-      }
-      auto r = sets_[i].render(out.sql, out.params, d, param_index, extra_args,
-                               extra_pos, false);
-      if (!r) {
-        return unexpected<error>(std::move(r).error());
-      }
+    auto params = detail::bind_slots_from_args(
+        tmpl->slots, extra_args,
+        "too few arguments bound to parameterized query",
+        "too many arguments bound to update query");
+    if (!params) {
+      return unexpected<error>(std::move(params).error());
     }
-
-    if (!where_.empty()) {
-      out.sql.append(" WHERE ");
-      auto r = where_.render(out.sql, out.params, d, param_index, extra_args,
-                             extra_pos, false);
-      if (!r) {
-        return unexpected<error>(std::move(r).error());
-      }
-    }
-
-    if (extra_pos != extra_args.size()) {
-      return make_error(errc::invalid_argument,
-                        "too many arguments bound to update query");
-    }
-    return out;
+    return built_sql{std::move(tmpl->sql), std::move(*params)};
   }
 
   template <sql_bind_value... Args>
@@ -2585,10 +2523,9 @@ class update_query {
     expr e;
     e.append_ident(c.table, c.name);
     e.append_raw(" = ");
-    e.tokens.push_back(
-        expr::token{expr::token_kind::param, {}, {}, std::nullopt});
+    e.append_deferred_param();
 
-    update_query<T, DB, next_params> next(std::move(db_));
+    update_query<T, DB, next_params> next(moved_self ? std::move(db_) : db_);
     if (moved_self) {
       next.sets_ = std::move(sets_);
     }
@@ -2615,31 +2552,21 @@ class remove_where_stage {
     requires matching_params<Params, Args...>
   [[nodiscard]] expected<built_sql, error> to_sql(dialect_kind d,
                                                   const Args&... args) const {
+    auto tmpl = build_template(d);
+    if (!tmpl) {
+      return unexpected<error>(std::move(tmpl).error());
+    }
     std::vector<sql_value> extra_args;
     extra_args.reserve(sizeof...(Args));
     (extra_args.push_back(to_sql_value(args)), ...);
-
-    built_sql out;
-    std::size_t param_index = 0;
-    std::size_t extra_pos = 0;
-
-    out.sql.append("DELETE FROM ")
-        .append(quote_ident(d, entity_meta<T>::table_name()));
-
-    if (!where_.empty()) {
-      out.sql.append(" WHERE ");
-      auto r = where_.render(out.sql, out.params, d, param_index, extra_args,
-                             extra_pos, false);
-      if (!r) {
-        return unexpected<error>(std::move(r).error());
-      }
+    auto params = detail::bind_slots_from_args(
+        tmpl->slots, extra_args,
+        "too few arguments bound to parameterized query",
+        "too many arguments bound to remove query");
+    if (!params) {
+      return unexpected<error>(std::move(params).error());
     }
-
-    if (extra_pos != extra_args.size()) {
-      return make_error(errc::invalid_argument,
-                        "too many arguments bound to remove query");
-    }
-    return out;
+    return built_sql{std::move(tmpl->sql), std::move(*params)};
   }
 
   template <sql_bind_value... Args>

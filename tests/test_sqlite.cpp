@@ -476,6 +476,11 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
   REQUIRE(empty_cnt.has_value());
   CHECK(*empty_cnt == 0);
 
+  auto empty_scalar_opt =
+      db.select(col<&Order::amount>).from<Order>().scalar_opt();
+  REQUIRE(empty_scalar_opt.has_value());
+  CHECK(!empty_scalar_opt->has_value());
+
   REQUIRE(db.insert(std::vector<User>{
       {0, "alice", "alice@ex.com", 30, Status::Active},
       {0, "bob", std::nullopt, 22, Status::Active},
@@ -498,6 +503,35 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
   REQUIRE(adults.has_value());
   REQUIRE(adults->size() == 1);
   CHECK(adults->front().name == "alice");
+
+  // not_like + parameterized between (with prepare) + offset-without-limit +
+  // non-empty scalar_opt
+  auto not_alice = db.from<User>()
+                       .where(col<&User::name>.not_like("al%"))
+                       .order_by<&User::id>()
+                       .offset(1)
+                       .all();
+  REQUIRE(not_alice.has_value());
+  REQUIRE(not_alice->size() == 1);
+  CHECK(not_alice->front().name == "charlie");
+
+  auto prep_btw = db.prepare(
+      db.from<User>()
+          .where(col<&User::age>.between(ormcxx::arg<int>, ormcxx::arg<int>))
+          .order_by<&User::id>());
+  REQUIRE(prep_btw.has_value());
+  auto btw_rows = prep_btw->all(20, 35);
+  REQUIRE(btw_rows.has_value());
+  REQUIRE(btw_rows->size() == 2);
+  CHECK(btw_rows->front().name == "alice");
+
+  auto top_amount = db.select(col<&Order::amount>)
+                        .from<Order>()
+                        .order_by<&Order::amount>(ormcxx::desc)
+                        .scalar_opt();
+  REQUIRE(top_amount.has_value());
+  REQUIRE(top_amount->has_value());
+  CHECK(**top_amount == 250);
 
   // Deferred param
   auto by_param = db.from<User>()

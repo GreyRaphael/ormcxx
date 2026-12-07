@@ -9,6 +9,8 @@
 #include <string_view>
 #include <type_traits>
 
+#include "ormcxx/error.hpp"
+#include "ormcxx/expected.hpp"
 #include "ormcxx/types.hpp"
 
 namespace ormcxx {
@@ -50,12 +52,16 @@ enum class dialect_kind { sqlite, mysql, postgresql, duckdb };
   return out;
 }
 
-inline void append_uint(std::string& out, std::size_t val) {
+inline void append_u64(std::string& out, std::uint64_t val) {
   char buf[32];
   auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
   if (ec == std::errc{}) {
     out.append(buf, ptr);
   }
+}
+
+inline void append_uint(std::string& out, std::size_t val) {
+  append_u64(out, static_cast<std::uint64_t>(val));
 }
 
 inline void append_placeholder(std::string& out, dialect_kind d,
@@ -76,9 +82,32 @@ namespace detail {
          (c >= '0' && c <= '9') || c == '_';
 }
 
+template <typename Num>
+[[nodiscard]] inline expected<Num, error> parse_strict_number(
+    std::string_view sv, const char* msg) {
+  Num val{};
+  const char* begin = sv.data();
+  const char* end = sv.data() + sv.size();
+  auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc{} || ptr != end) {
+    return make_error(errc::type_conversion_failed, msg);
+  }
+  return val;
+}
+
+template <typename Num>
+[[nodiscard]] inline std::string format_number(Num v) {
+  char buf[64];
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+  return (ec == std::errc{}) ? std::string(buf, ptr) : std::string{};
+}
+
 [[nodiscard]] inline std::size_t match_dollar_quote_tag(std::string_view sql,
                                                         std::size_t pos) noexcept {
   if (pos >= sql.size() || sql[pos] != '$') {
+    return 0;
+  }
+  if (pos + 1 < sql.size() && sql[pos + 1] >= '0' && sql[pos + 1] <= '9') {
     return 0;
   }
   std::size_t j = pos + 1;
@@ -174,6 +203,17 @@ template <typename IntT>
   for (std::size_t i = 0; i < sql.size(); ++i) {
     const char c = sql[i];
     if (c == '?') {
+      if (i + 1 < sql.size() && sql[i + 1] == '?') {
+        out.push_back('?');
+        ++i;
+        continue;
+      }
+      if (i + 1 < sql.size() && (sql[i + 1] == '|' || sql[i + 1] == '&')) {
+        out.push_back('?');
+        out.push_back(sql[i + 1]);
+        ++i;
+        continue;
+      }
       append_placeholder(out, dialect_kind::postgresql, ++idx);
       continue;
     }
@@ -235,13 +275,22 @@ template <typename IntT>
     if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
       const std::size_t start = i;
       i += 2;
-      while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) {
+      int depth = 1;
+      while (i < sql.size() && depth > 0) {
+        if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+          ++depth;
+          i += 2;
+          continue;
+        }
+        if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
+          --depth;
+          i += 2;
+          continue;
+        }
         ++i;
       }
-      const std::size_t end =
-          (i + 1 < sql.size()) ? (i + 2) : sql.size();
-      out.append(sql.substr(start, end - start));
-      i = end - 1;
+      out.append(sql.substr(start, i - start));
+      --i;
       continue;
     }
 

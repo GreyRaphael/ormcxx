@@ -453,6 +453,14 @@ TEST_CASE("dialect quoting, type mapping, and pg placeholder rewriting") {
   CHECK(rewritten ==
         "SELECT 'a?b', 'it''s ?', E'esc\\'?here', \"col?\", $$?$$, "
         "$tag$?$tag$ -- ?\n/* ? */ FROM t WHERE a = $1 AND b = $2");
+
+  // Nested PG block comments, jsonb ?|/?&, literal ?? escape, and $1/$2 guard
+  const std::string pg_adv = ormcxx::rewrite_pg_placeholders(
+      "/* outer /* inner ? */ ? */ SELECT '\?\?', data ?| ?, data ?& ?, "
+      "$1 + $2, ??literal WHERE x = ?");
+  CHECK(pg_adv ==
+        "/* outer /* inner ? */ ? */ SELECT '\?\?', data ?| $1, data ?& $2, "
+        "$1 + $2, ?literal WHERE x = $3");
 }
 
 TEST_CASE("DDL and CRUD SQL generation across dialects") {
@@ -775,6 +783,58 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
     static_assert(!constraint_probes::can_inner_join<
                   User, Order,
                   decltype(col<&test_entities::CompositeItem::qty> > 0)>);
+
+    // OFFSET without LIMIT generates dialect-safe SQL
+    auto off_sqlite =
+        ormcxx::from<User>().offset(5).to_sql(ormcxx::dialect_kind::sqlite);
+    REQUIRE(off_sqlite.has_value());
+    CHECK(off_sqlite->sql.ends_with(" LIMIT -1 OFFSET 5"));
+
+    auto off_mysql =
+        ormcxx::from<User>().offset(5).to_sql(ormcxx::dialect_kind::mysql);
+    REQUIRE(off_mysql.has_value());
+    CHECK(off_mysql->sql.ends_with(" LIMIT 18446744073709551615 OFFSET 5"));
+
+    auto off_pg =
+        ormcxx::from<User>().offset(5).to_sql(ormcxx::dialect_kind::postgresql);
+    REQUIRE(off_pg.has_value());
+    CHECK(off_pg->sql.ends_with(" OFFSET 5"));
+    CHECK(off_pg->sql.find("LIMIT") == std::string::npos);
+
+    // not_like & parameterized between
+    auto q_not_like =
+        ormcxx::from<User>()
+            .where(col<&User::username>.not_like("bot%") &&
+                   col<&User::username>.not_like(ormcxx::param) &&
+                   col<&User::username>.not_like(ormcxx::arg<std::string_view>))
+            .to_sql(ormcxx::dialect_kind::postgresql, "spam%", "test%");
+    REQUIRE(q_not_like.has_value());
+    CHECK(q_not_like->sql.find("NOT LIKE $1") != std::string::npos);
+    CHECK(q_not_like->sql.find("NOT LIKE $2") != std::string::npos);
+    CHECK(q_not_like->sql.find("NOT LIKE $3") != std::string::npos);
+    REQUIRE(q_not_like->params.size() == 3);
+
+    auto q_btw =
+        ormcxx::from<User>()
+            .where(col<&User::id>.between(ormcxx::arg<int>, ormcxx::arg<int>) &&
+                   col<&User::id>.between(ormcxx::param, 100))
+            .to_sql(ormcxx::dialect_kind::postgresql, 5, 50, std::int64_t{10});
+    REQUIRE(q_btw.has_value());
+    CHECK(q_btw->sql.find("BETWEEN $1 AND $2") != std::string::npos);
+    CHECK(q_btw->sql.find("BETWEEN $3 AND $4") != std::string::npos);
+    REQUIRE(q_btw->params.size() == 4);
+    CHECK(std::get<std::int64_t>(q_btw->params[0]) == 5);
+    CHECK(std::get<std::int64_t>(q_btw->params[1]) == 50);
+    CHECK(std::get<std::int64_t>(q_btw->params[2]) == 10);
+    CHECK(std::get<std::int64_t>(q_btw->params[3]) == 100);
+    static_assert(constraint_probes::can_to_sql<decltype(ormcxx::from<User>().where(
+                                                    col<&User::id>.between(
+                                                        ormcxx::arg<int>, 10))),
+                                                int>);
+    static_assert(!constraint_probes::can_to_sql<decltype(ormcxx::from<User>().where(
+                                                     col<&User::id>.between(
+                                                         ormcxx::arg<int>, 10))),
+                                                 const char*>);
   }
 
   SUBCASE("update_query, remove_query, and find_by_pk SQL") {

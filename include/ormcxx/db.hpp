@@ -469,27 +469,9 @@ template <sql_bind_value... Args>
   std::vector<sql_value> extra_args;
   extra_args.reserve(sizeof...(Args));
   (extra_args.push_back(to_sql_value(args)), ...);
-
-  std::vector<sql_value> out;
-  out.reserve(slots.size());
-  std::size_t extra_pos = 0;
-  for (const auto& slot : slots) {
-    if (slot.has_value()) {
-      out.push_back(*slot);
-    }
-    else {
-      if (extra_pos >= extra_args.size()) {
-        return make_error(errc::invalid_argument,
-                          "too few arguments bound to prepared statement");
-      }
-      out.push_back(std::move(extra_args[extra_pos++]));
-    }
-  }
-  if (extra_pos != extra_args.size()) {
-    return make_error(errc::invalid_argument,
-                      "too many arguments bound to prepared statement");
-  }
-  return out;
+  return bind_slots_from_args(
+      slots, extra_args, "too few arguments bound to prepared statement",
+      "too many arguments bound to prepared statement");
 }
 
 template <dialect_kind Dialect, typename Fn, sql_bind_value... Args>
