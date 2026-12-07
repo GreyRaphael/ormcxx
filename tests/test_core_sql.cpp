@@ -392,6 +392,54 @@ TEST_CASE("expected and error behavior") {
 #endif
   static_assert(
       std::is_move_assignable_v<ormcxx::expected<ThrowingMove, ormcxx::error>>);
+
+  // C++20 constrained SMF triviality and copyability checks
+  static_assert(std::is_trivially_copy_constructible_v<ormcxx::expected<int, int>>);
+  static_assert(std::is_trivially_move_constructible_v<ormcxx::expected<int, int>>);
+  static_assert(std::is_trivially_copy_assignable_v<ormcxx::expected<int, int>>);
+  static_assert(std::is_trivially_move_assignable_v<ormcxx::expected<int, int>>);
+  static_assert(std::is_trivially_destructible_v<ormcxx::expected<int, int>>);
+
+  static_assert(
+      std::is_trivially_copy_constructible_v<ormcxx::expected<void, int>>);
+  static_assert(
+      std::is_trivially_move_constructible_v<ormcxx::expected<void, int>>);
+  static_assert(
+      std::is_trivially_copy_assignable_v<ormcxx::expected<void, int>>);
+  static_assert(
+      std::is_trivially_move_assignable_v<ormcxx::expected<void, int>>);
+  static_assert(std::is_trivially_destructible_v<ormcxx::expected<void, int>>);
+
+  static_assert(!std::is_copy_constructible_v<
+                ormcxx::expected<std::unique_ptr<int>, int>>);
+  static_assert(
+      std::is_move_constructible_v<ormcxx::expected<std::unique_ptr<int>, int>>);
+
+  // Self-assignment and emplace self-aliasing safety
+  ormcxx::expected<std::string, int> self_s{std::string("hello")};
+  const auto& self_s_cref = self_s;
+  self_s = self_s_cref;
+  REQUIRE(self_s.has_value());
+  CHECK(*self_s == "hello");
+
+  self_s.emplace(self_s.value());
+  REQUIRE(self_s.has_value());
+  CHECK(*self_s == "hello");
+
+  self_s.emplace(*self_s + "!");
+  REQUIRE(self_s.has_value());
+  CHECK(*self_s == "hello!");
+
+  self_s.emplace(std::string_view(*self_s));
+  REQUIRE(self_s.has_value());
+  CHECK(*self_s == "hello!");
+
+  ormcxx::expected<void, std::string> self_v{
+      ormcxx::unexpected<std::string>("keep_err")};
+  const auto& self_v_cref = self_v;
+  self_v = self_v_cref;
+  CHECK(!self_v.has_value());
+  CHECK(self_v.error() == "keep_err");
 }
 
 TEST_CASE("sql_types and to_sql_value conversions") {
@@ -1074,6 +1122,43 @@ TEST_CASE("optional macros: schema and expected error propagation") {
     REQUIRE(!err2.has_value());
     CHECK(err2.error().code == ormcxx::errc::prepare_failed);
     CHECK(err2.error().message == "pair failed");
+
+    // Lvalue arguments to ORMCXX_TRY / ORMCXX_TRY_ASSIGN must not be moved from
+    ormcxx::expected<void, ormcxx::error> lval_err{
+        ormcxx::make_error(ormcxx::errc::invalid_argument, "keep_lval_err")};
+    auto propagate_lval_err = [&]() -> ormcxx::expected<int, ormcxx::error> {
+      ORMCXX_TRY(lval_err);
+      return 1;
+    };
+    auto lval_err_ret = propagate_lval_err();
+    REQUIRE(!lval_err_ret.has_value());
+    CHECK(lval_err_ret.error().message == "keep_lval_err");
+    CHECK(lval_err.error().message == "keep_lval_err");
+
+    ormcxx::expected<std::string, ormcxx::error> lval_ok{
+        std::string("keep_lval_value_long_string_payload")};
+    auto propagate_lval_ok =
+        [&]() -> ormcxx::expected<std::string, ormcxx::error> {
+      ORMCXX_TRY_ASSIGN(std::string copied, lval_ok);
+      return copied;
+    };
+    auto lval_ok_ret = propagate_lval_ok();
+    REQUIRE(lval_ok_ret.has_value());
+    CHECK(*lval_ok_ret == "keep_lval_value_long_string_payload");
+    CHECK(*lval_ok == "keep_lval_value_long_string_payload");
+
+    auto make_str_ptr = [](int v)
+        -> ormcxx::expected<std::unique_ptr<int>, ormcxx::error> {
+      return std::make_unique<int>(v);
+    };
+    auto move_rval_ok =
+        [&]() -> ormcxx::expected<int, ormcxx::error> {
+      ORMCXX_TRY_ASSIGN(auto moved_ptr, make_str_ptr(99));
+      return *moved_ptr;
+    };
+    auto rval_ok_ret = move_rval_ok();
+    REQUIRE(rval_ok_ret.has_value());
+    CHECK(*rval_ok_ret == 99);
   }
 }
 

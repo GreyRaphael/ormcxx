@@ -240,6 +240,9 @@ struct expected_ops_base : expected_storage<T, E> {
 
   template <typename U>
   constexpr void assign_from_expected(U&& rhs) {
+    if (this == std::addressof(rhs)) {
+      return;
+    }
     if (this->has_val_ && rhs.has_val_) {
       this->val_ = std::forward<U>(rhs).val_;
     }
@@ -254,216 +257,6 @@ struct expected_ops_base : expected_storage<T, E> {
       reinit_member(this->val_, this->err_, std::forward<U>(rhs).val_);
       this->has_val_ = true;
     }
-  }
-};
-
-enum class smf_kind { trivial, non_trivial, deleted };
-
-template <typename T, typename E>
-consteval smf_kind copy_ctor_kind() {
-  if constexpr (!std::is_copy_constructible_v<T> ||
-                !std::is_copy_constructible_v<E>) {
-    return smf_kind::deleted;
-  }
-  else if constexpr (std::is_trivially_copy_constructible_v<T> &&
-                     std::is_trivially_copy_constructible_v<E>) {
-    return smf_kind::trivial;
-  }
-  else {
-    return smf_kind::non_trivial;
-  }
-}
-
-template <typename T, typename E>
-consteval smf_kind move_ctor_kind() {
-  if constexpr (!std::is_move_constructible_v<T> ||
-                !std::is_move_constructible_v<E>) {
-    return smf_kind::deleted;
-  }
-  else if constexpr (std::is_trivially_move_constructible_v<T> &&
-                     std::is_trivially_move_constructible_v<E>) {
-    return smf_kind::trivial;
-  }
-  else {
-    return smf_kind::non_trivial;
-  }
-}
-
-template <typename T, typename E>
-consteval smf_kind copy_assign_kind() {
-  if constexpr (!std::is_copy_constructible_v<T> ||
-                !std::is_copy_assignable_v<T> ||
-                !std::is_copy_constructible_v<E> ||
-                !std::is_copy_assignable_v<E> ||
-                (exceptions_enabled_v &&
-                 !std::is_nothrow_move_constructible_v<T> &&
-                 !std::is_nothrow_move_constructible_v<E>)) {
-    return smf_kind::deleted;
-  }
-  else if constexpr (std::is_trivially_copy_constructible_v<T> &&
-                     std::is_trivially_copy_assignable_v<T> &&
-                     std::is_trivially_destructible_v<T> &&
-                     std::is_trivially_copy_constructible_v<E> &&
-                     std::is_trivially_copy_assignable_v<E> &&
-                     std::is_trivially_destructible_v<E>) {
-    return smf_kind::trivial;
-  }
-  else {
-    return smf_kind::non_trivial;
-  }
-}
-
-template <typename T, typename E>
-consteval smf_kind move_assign_kind() {
-  if constexpr (!std::is_move_constructible_v<T> ||
-                !std::is_move_assignable_v<T> ||
-                !std::is_move_constructible_v<E> ||
-                !std::is_move_assignable_v<E> ||
-                (exceptions_enabled_v &&
-                 !std::is_nothrow_move_constructible_v<T> &&
-                 !std::is_nothrow_move_constructible_v<E>)) {
-    return smf_kind::deleted;
-  }
-  else if constexpr (std::is_trivially_move_constructible_v<T> &&
-                     std::is_trivially_move_assignable_v<T> &&
-                     std::is_trivially_destructible_v<T> &&
-                     std::is_trivially_move_constructible_v<E> &&
-                     std::is_trivially_move_assignable_v<E> &&
-                     std::is_trivially_destructible_v<E>) {
-    return smf_kind::trivial;
-  }
-  else {
-    return smf_kind::non_trivial;
-  }
-}
-
-template <typename T, typename E, smf_kind = copy_ctor_kind<T, E>()>
-struct expected_copy_ctor_base : expected_ops_base<T, E> {
-  using expected_ops_base<T, E>::expected_ops_base;
-};
-
-template <typename T, typename E>
-struct expected_copy_ctor_base<T, E, smf_kind::deleted>
-    : expected_ops_base<T, E> {
-  using expected_ops_base<T, E>::expected_ops_base;
-  expected_copy_ctor_base() = default;
-  expected_copy_ctor_base(const expected_copy_ctor_base&) = delete;
-  expected_copy_ctor_base(expected_copy_ctor_base&&) = default;
-  expected_copy_ctor_base& operator=(const expected_copy_ctor_base&) = default;
-  expected_copy_ctor_base& operator=(expected_copy_ctor_base&&) = default;
-};
-
-template <typename T, typename E>
-struct expected_copy_ctor_base<T, E, smf_kind::non_trivial>
-    : expected_ops_base<T, E> {
-  using base = expected_ops_base<T, E>;
-  using base::base;
-  expected_copy_ctor_base() = default;
-  constexpr expected_copy_ctor_base(const expected_copy_ctor_base& other)
-      : base(typename base::copy_from_t{}, other) {}
-  expected_copy_ctor_base(expected_copy_ctor_base&&) = default;
-  expected_copy_ctor_base& operator=(const expected_copy_ctor_base&) = default;
-  expected_copy_ctor_base& operator=(expected_copy_ctor_base&&) = default;
-};
-
-template <typename T, typename E, smf_kind = move_ctor_kind<T, E>()>
-struct expected_move_ctor_base : expected_copy_ctor_base<T, E> {
-  using expected_copy_ctor_base<T, E>::expected_copy_ctor_base;
-};
-
-template <typename T, typename E>
-struct expected_move_ctor_base<T, E, smf_kind::deleted>
-    : expected_copy_ctor_base<T, E> {
-  using expected_copy_ctor_base<T, E>::expected_copy_ctor_base;
-  expected_move_ctor_base() = default;
-  expected_move_ctor_base(const expected_move_ctor_base&) = default;
-  expected_move_ctor_base(expected_move_ctor_base&&) = delete;
-  expected_move_ctor_base& operator=(const expected_move_ctor_base&) = default;
-  expected_move_ctor_base& operator=(expected_move_ctor_base&&) = default;
-};
-
-template <typename T, typename E>
-struct expected_move_ctor_base<T, E, smf_kind::non_trivial>
-    : expected_copy_ctor_base<T, E> {
-  using base = expected_copy_ctor_base<T, E>;
-  using base::base;
-  expected_move_ctor_base() = default;
-  expected_move_ctor_base(const expected_move_ctor_base&) = default;
-  constexpr expected_move_ctor_base(expected_move_ctor_base&& other) noexcept(
-      std::is_nothrow_move_constructible_v<T>&&
-          std::is_nothrow_move_constructible_v<E>)
-      : base(typename base::move_from_t{}, std::move(other)) {}
-  expected_move_ctor_base& operator=(const expected_move_ctor_base&) = default;
-  expected_move_ctor_base& operator=(expected_move_ctor_base&&) = default;
-};
-
-template <typename T, typename E, smf_kind = copy_assign_kind<T, E>()>
-struct expected_copy_assign_base : expected_move_ctor_base<T, E> {
-  using expected_move_ctor_base<T, E>::expected_move_ctor_base;
-};
-
-template <typename T, typename E>
-struct expected_copy_assign_base<T, E, smf_kind::deleted>
-    : expected_move_ctor_base<T, E> {
-  using expected_move_ctor_base<T, E>::expected_move_ctor_base;
-  expected_copy_assign_base() = default;
-  expected_copy_assign_base(const expected_copy_assign_base&) = default;
-  expected_copy_assign_base(expected_copy_assign_base&&) = default;
-  expected_copy_assign_base& operator=(const expected_copy_assign_base&) =
-      delete;
-  expected_copy_assign_base& operator=(expected_copy_assign_base&&) = default;
-};
-
-template <typename T, typename E>
-struct expected_copy_assign_base<T, E, smf_kind::non_trivial>
-    : expected_move_ctor_base<T, E> {
-  using base = expected_move_ctor_base<T, E>;
-  using base::base;
-  expected_copy_assign_base() = default;
-  expected_copy_assign_base(const expected_copy_assign_base&) = default;
-  expected_copy_assign_base(expected_copy_assign_base&&) = default;
-  constexpr expected_copy_assign_base& operator=(
-      const expected_copy_assign_base& other) {
-    this->assign_from_expected(other);
-    return *this;
-  }
-  expected_copy_assign_base& operator=(expected_copy_assign_base&&) = default;
-};
-
-template <typename T, typename E, smf_kind = move_assign_kind<T, E>()>
-struct expected_move_assign_base : expected_copy_assign_base<T, E> {
-  using expected_copy_assign_base<T, E>::expected_copy_assign_base;
-};
-
-template <typename T, typename E>
-struct expected_move_assign_base<T, E, smf_kind::deleted>
-    : expected_copy_assign_base<T, E> {
-  using expected_copy_assign_base<T, E>::expected_copy_assign_base;
-  expected_move_assign_base() = default;
-  expected_move_assign_base(const expected_move_assign_base&) = default;
-  expected_move_assign_base(expected_move_assign_base&&) = default;
-  expected_move_assign_base& operator=(const expected_move_assign_base&) =
-      default;
-  expected_move_assign_base& operator=(expected_move_assign_base&&) = delete;
-};
-
-template <typename T, typename E>
-struct expected_move_assign_base<T, E, smf_kind::non_trivial>
-    : expected_copy_assign_base<T, E> {
-  using base = expected_copy_assign_base<T, E>;
-  using base::base;
-  expected_move_assign_base() = default;
-  expected_move_assign_base(const expected_move_assign_base&) = default;
-  expected_move_assign_base(expected_move_assign_base&&) = default;
-  expected_move_assign_base& operator=(const expected_move_assign_base&) =
-      default;
-  constexpr expected_move_assign_base& operator=(
-      expected_move_assign_base&& other) noexcept(std::is_nothrow_move_constructible_v<T>&&
-                                                      std::is_nothrow_move_assignable_v<T>&&
-                                                          std::is_nothrow_move_constructible_v<E>&&
-                                                              std::is_nothrow_move_assignable_v<E>) {
-    this->assign_from_expected(std::move(other));
-    return *this;
   }
 };
 
@@ -560,31 +353,133 @@ using unwrap_expected_error_t =
 }  // namespace detail
 
 template <typename T, typename E>
-class expected : private detail::expected_move_assign_base<T, E> {
+class expected : private detail::expected_ops_base<T, E> {
   static_assert(!std::is_reference_v<T>, "T cannot be a reference");
   static_assert(!std::is_function_v<T>, "T cannot be a function");
   static_assert(!std::is_same_v<std::remove_cv_t<T>, std::in_place_t>);
   static_assert(!std::is_same_v<std::remove_cv_t<T>, unexpect_t>);
   static_assert(!detail::is_unexpected_v<T>);
 
-  using base = detail::expected_move_assign_base<T, E>;
+  using base = detail::expected_ops_base<T, E>;
 
  public:
   using value_type = T;
   using error_type = E;
   using unexpected_type = unexpected<E>;
 
-  template <typename U>
-  using rebind = expected<U, error_type>;
-
   constexpr expected() noexcept(std::is_nothrow_default_constructible_v<T>)
     requires std::default_initializable<T>
       : base() {}
 
-  constexpr expected(const expected&) = default;
-  constexpr expected(expected&&) = default;
-  constexpr expected& operator=(const expected&) = default;
-  constexpr expected& operator=(expected&&) = default;
+  constexpr expected(const expected&)
+    requires(std::is_copy_constructible_v<T> &&
+             std::is_copy_constructible_v<E> &&
+             std::is_trivially_copy_constructible_v<T> &&
+             std::is_trivially_copy_constructible_v<E>)
+  = default;
+
+  constexpr expected(const expected& other)
+    requires(std::is_copy_constructible_v<T> &&
+             std::is_copy_constructible_v<E> &&
+             !(std::is_trivially_copy_constructible_v<T> &&
+               std::is_trivially_copy_constructible_v<E>))
+      : base(typename base::copy_from_t{}, other) {}
+
+  constexpr expected(expected&&) noexcept(
+      std::is_nothrow_move_constructible_v<T>&&
+          std::is_nothrow_move_constructible_v<E>)
+    requires(std::is_move_constructible_v<T> &&
+             std::is_move_constructible_v<E> &&
+             std::is_trivially_move_constructible_v<T> &&
+             std::is_trivially_move_constructible_v<E>)
+  = default;
+
+  constexpr expected(expected&& other) noexcept(
+      std::is_nothrow_move_constructible_v<T>&&
+          std::is_nothrow_move_constructible_v<E>)
+    requires(std::is_move_constructible_v<T> &&
+             std::is_move_constructible_v<E> &&
+             !(std::is_trivially_move_constructible_v<T> &&
+               std::is_trivially_move_constructible_v<E>))
+      : base(typename base::move_from_t{}, std::move(other)) {}
+
+  constexpr expected& operator=(const expected&)
+    requires(std::is_copy_constructible_v<T> &&
+             std::is_copy_assignable_v<T> &&
+             std::is_copy_constructible_v<E> &&
+             std::is_copy_assignable_v<E> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_move_constructible_v<T> ||
+              std::is_nothrow_move_constructible_v<E>) &&
+             std::is_trivially_copy_constructible_v<T> &&
+             std::is_trivially_copy_assignable_v<T> &&
+             std::is_trivially_destructible_v<T> &&
+             std::is_trivially_copy_constructible_v<E> &&
+             std::is_trivially_copy_assignable_v<E> &&
+             std::is_trivially_destructible_v<E>)
+  = default;
+
+  constexpr expected& operator=(const expected& other)
+    requires(std::is_copy_constructible_v<T> &&
+             std::is_copy_assignable_v<T> &&
+             std::is_copy_constructible_v<E> &&
+             std::is_copy_assignable_v<E> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_move_constructible_v<T> ||
+              std::is_nothrow_move_constructible_v<E>) &&
+             !(std::is_trivially_copy_constructible_v<T> &&
+               std::is_trivially_copy_assignable_v<T> &&
+               std::is_trivially_destructible_v<T> &&
+               std::is_trivially_copy_constructible_v<E> &&
+               std::is_trivially_copy_assignable_v<E> &&
+               std::is_trivially_destructible_v<E>))
+  {
+    this->assign_from_expected(static_cast<const base&>(other));
+    return *this;
+  }
+
+  constexpr expected& operator=(expected&&) noexcept(
+      std::is_nothrow_move_constructible_v<T>&&
+          std::is_nothrow_move_assignable_v<T>&&
+              std::is_nothrow_move_constructible_v<E>&&
+                  std::is_nothrow_move_assignable_v<E>)
+    requires(std::is_move_constructible_v<T> &&
+             std::is_move_assignable_v<T> &&
+             std::is_move_constructible_v<E> &&
+             std::is_move_assignable_v<E> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_move_constructible_v<T> ||
+              std::is_nothrow_move_constructible_v<E>) &&
+             std::is_trivially_move_constructible_v<T> &&
+             std::is_trivially_move_assignable_v<T> &&
+             std::is_trivially_destructible_v<T> &&
+             std::is_trivially_move_constructible_v<E> &&
+             std::is_trivially_move_assignable_v<E> &&
+             std::is_trivially_destructible_v<E>)
+  = default;
+
+  constexpr expected& operator=(expected&& other) noexcept(
+      std::is_nothrow_move_constructible_v<T>&&
+          std::is_nothrow_move_assignable_v<T>&&
+              std::is_nothrow_move_constructible_v<E>&&
+                  std::is_nothrow_move_assignable_v<E>)
+    requires(std::is_move_constructible_v<T> &&
+             std::is_move_assignable_v<T> &&
+             std::is_move_constructible_v<E> &&
+             std::is_move_assignable_v<E> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_move_constructible_v<T> ||
+              std::is_nothrow_move_constructible_v<E>) &&
+             !(std::is_trivially_move_constructible_v<T> &&
+               std::is_trivially_move_assignable_v<T> &&
+               std::is_trivially_destructible_v<T> &&
+               std::is_trivially_move_constructible_v<E> &&
+               std::is_trivially_move_assignable_v<E> &&
+               std::is_trivially_destructible_v<E>))
+  {
+    this->assign_from_expected(static_cast<base&&>(other));
+    return *this;
+  }
 
   template <typename U = T>
     requires(!std::same_as<std::remove_cvref_t<U>, expected> &&
@@ -697,7 +592,18 @@ class expected : private detail::expected_move_assign_base<T, E> {
   constexpr T& emplace(Args&&... args) noexcept(
       std::is_nothrow_constructible_v<T, Args...>) {
     if (this->has_val_) {
-      this->reinit_member(this->val_, this->val_, std::forward<Args>(args)...);
+      if constexpr (std::is_move_constructible_v<T> &&
+                    (!detail::exceptions_enabled_v ||
+                     std::is_nothrow_move_constructible_v<T>)) {
+        T tmp(std::forward<Args>(args)...);
+        std::destroy_at(std::addressof(this->val_));
+        std::construct_at(std::addressof(this->val_), std::move(tmp));
+      }
+      else {
+        std::destroy_at(std::addressof(this->val_));
+        std::construct_at(std::addressof(this->val_),
+                          std::forward<Args>(args)...);
+      }
     }
     else {
       this->reinit_member(this->val_, this->err_, std::forward<Args>(args)...);
@@ -715,8 +621,18 @@ class expected : private detail::expected_move_assign_base<T, E> {
   constexpr T& emplace(std::initializer_list<U> il, Args&&... args) noexcept(
       std::is_nothrow_constructible_v<T, std::initializer_list<U>&, Args...>) {
     if (this->has_val_) {
-      this->reinit_member(this->val_, this->val_, il,
+      if constexpr (std::is_move_constructible_v<T> &&
+                    (!detail::exceptions_enabled_v ||
+                     std::is_nothrow_move_constructible_v<T>)) {
+        T tmp(il, std::forward<Args>(args)...);
+        std::destroy_at(std::addressof(this->val_));
+        std::construct_at(std::addressof(this->val_), std::move(tmp));
+      }
+      else {
+        std::destroy_at(std::addressof(this->val_));
+        std::construct_at(std::addressof(this->val_), il,
                           std::forward<Args>(args)...);
+      }
     }
     else {
       this->reinit_member(this->val_, this->err_, il,
@@ -1174,9 +1090,6 @@ class expected<void, E> : private detail::expected_void_storage<E> {
   using error_type = E;
   using unexpected_type = unexpected<E>;
 
-  template <typename U>
-  using rebind = expected<U, error_type>;
-
   constexpr expected() noexcept = default;
   constexpr explicit expected(std::in_place_t) noexcept : base() {}
 
@@ -1231,10 +1144,24 @@ class expected<void, E> : private detail::expected_void_storage<E> {
       std::is_nothrow_constructible_v<E, Args...>)
       : base(unexpect, std::forward<Args>(args)...) {}
 
+  constexpr expected& operator=(const expected&)
+    requires(std::is_copy_constructible_v<E> &&
+             std::is_copy_assignable_v<E> &&
+             std::is_trivially_copy_constructible_v<E> &&
+             std::is_trivially_copy_assignable_v<E> &&
+             std::is_trivially_destructible_v<E>)
+  = default;
+
   constexpr expected& operator=(const expected& other)
     requires(std::is_copy_constructible_v<E> &&
-             std::is_copy_assignable_v<E>)
+             std::is_copy_assignable_v<E> &&
+             !(std::is_trivially_copy_constructible_v<E> &&
+               std::is_trivially_copy_assignable_v<E> &&
+               std::is_trivially_destructible_v<E>))
   {
+    if (this == std::addressof(other)) {
+      return *this;
+    }
     if (this->has_val_ && !other.has_val_) {
       std::construct_at(std::addressof(this->err_), other.err_);
       this->has_val_ = false;
@@ -1249,12 +1176,28 @@ class expected<void, E> : private detail::expected_void_storage<E> {
     return *this;
   }
 
+  constexpr expected& operator=(expected&&) noexcept(
+      std::is_nothrow_move_constructible_v<E>&&
+          std::is_nothrow_move_assignable_v<E>)
+    requires(std::is_move_constructible_v<E> &&
+             std::is_move_assignable_v<E> &&
+             std::is_trivially_move_constructible_v<E> &&
+             std::is_trivially_move_assignable_v<E> &&
+             std::is_trivially_destructible_v<E>)
+  = default;
+
   constexpr expected& operator=(expected&& other) noexcept(
       std::is_nothrow_move_constructible_v<E>&&
           std::is_nothrow_move_assignable_v<E>)
     requires(std::is_move_constructible_v<E> &&
-             std::is_move_assignable_v<E>)
+             std::is_move_assignable_v<E> &&
+             !(std::is_trivially_move_constructible_v<E> &&
+               std::is_trivially_move_assignable_v<E> &&
+               std::is_trivially_destructible_v<E>))
   {
+    if (this == std::addressof(other)) {
+      return *this;
+    }
     if (this->has_val_ && !other.has_val_) {
       std::construct_at(std::addressof(this->err_), std::move(other.err_));
       this->has_val_ = false;

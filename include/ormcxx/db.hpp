@@ -38,11 +38,24 @@ concept row_reader = requires(const Reader& r, std::size_t col) {
   { r.get_blob(col) } -> std::same_as<expected<blob, error>>;
 };
 
+namespace detail {
+
+struct probe_row_callback {
+  template <row_reader Reader>
+  expected<bool, error> operator()(const Reader&) const {
+    return true;
+  }
+};
+
+}  // namespace detail
+
 template <typename Backend>
 concept db_backend = requires(
     Backend& b, const Backend& cb, const typename Backend::options& opts,
     std::string_view sql, std::span<const sql_value> params,
-    std::span<const std::vector<sql_value>> batch_params) {
+    std::span<const std::vector<sql_value>> batch_params,
+    typename Backend::prepared_statement& stmt,
+    detail::probe_row_callback probe_cb) {
   typename Backend::options;
   typename Backend::prepared_statement;
   requires std::movable<typename Backend::prepared_statement>;
@@ -51,6 +64,8 @@ concept db_backend = requires(
   { b.open_backend(opts) } -> std::same_as<result<void>>;
   { b.close() };
   { cb.is_open() } -> std::convertible_to<bool>;
+  { cb.in_transaction() } -> std::convertible_to<bool>;
+  { b.reset_prepared_epoch() };
   { b.ping() } -> std::same_as<result<void>>;
   { b.begin() } -> std::same_as<result<void>>;
   { b.commit() } -> std::same_as<result<void>>;
@@ -58,9 +73,12 @@ concept db_backend = requires(
   { b.execute(sql, params) } -> std::same_as<result<std::uint64_t>>;
   { b.execute_insert_id(sql, params) } -> std::same_as<result<std::int64_t>>;
   { b.execute_batch(sql, batch_params) } -> std::same_as<result<std::uint64_t>>;
+  { b.query_rows(sql, params, probe_cb) } -> std::same_as<result<void>>;
   {
     b.prepare(sql)
   } -> std::same_as<result<typename Backend::prepared_statement>>;
+  { stmt.execute(params) } -> std::same_as<result<std::uint64_t>>;
+  { stmt.query_rows(params, probe_cb) } -> std::same_as<result<void>>;
 };
 
 namespace detail {

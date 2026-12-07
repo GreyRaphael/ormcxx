@@ -2,7 +2,6 @@
 
 #include <sqlite3.h>
 
-#include <charconv>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -164,19 +163,6 @@ class sqlite_row_reader {
       return {};
     }
     return std::string_view(ptr, static_cast<std::size_t>(bytes));
-  }
-
-  template <typename Num>
-  [[nodiscard]] static expected<Num, error> parse_strict_number(
-      std::string_view sv, const char* msg) {
-    Num val{};
-    const char* begin = sv.data();
-    const char* end = sv.data() + sv.size();
-    auto [ptr, ec] = std::from_chars(begin, end, val);
-    if (ec != std::errc{} || ptr != end) {
-      return make_error(errc::type_conversion_failed, msg);
-    }
-    return val;
   }
 
   sqlite3_stmt* stmt_{nullptr};

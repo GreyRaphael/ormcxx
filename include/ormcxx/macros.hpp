@@ -55,7 +55,8 @@
 // Early-return error propagation for ormcxx::expected<T, ormcxx::error>.
 #define ORMCXX_TRY(...)                                                        \
   if (auto&& _ormcxx_res = (__VA_ARGS__); !_ormcxx_res) {                      \
-    return ::ormcxx::unexpected(::std::move(_ormcxx_res).error());             \
+    return ::ormcxx::unexpected(                                               \
+        ::std::forward<decltype(_ormcxx_res)>(_ormcxx_res).error());           \
   }                                                                            \
   else                                                                         \
     static_cast<void>(0)
@@ -63,9 +64,10 @@
 #define ORMCXX_DETAIL_TRY_ASSIGN_IMPL(TmpVar, VarDecl, ...)                    \
   auto&& TmpVar = (__VA_ARGS__);                                               \
   if (!TmpVar) {                                                               \
-    return ::ormcxx::unexpected(::std::move(TmpVar).error());                  \
+    return ::ormcxx::unexpected(                                               \
+        ::std::forward<decltype(TmpVar)>(TmpVar).error());                     \
   }                                                                            \
-  VarDecl = ::std::move(*TmpVar)
+  VarDecl = *::std::forward<decltype(TmpVar)>(TmpVar)
 
 // Unwrap expected<T, error> into VarDecl or return its error early.
 #define ORMCXX_TRY_ASSIGN(VarDecl, ...)                                        \

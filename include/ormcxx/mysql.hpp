@@ -375,7 +375,9 @@ class mysql {
   mysql(mysql&& other) noexcept
       : holder_(std::move(other.holder_)),
         alive_(std::move(other.alive_)),
+#ifndef SERVER_STATUS_IN_TRANS
         in_transaction_(std::exchange(other.in_transaction_, false)),
+#endif
         streaming_fetch_(other.streaming_fetch_),
         max_result_buffer_size_(other.max_result_buffer_size_) {}
 
@@ -384,7 +386,9 @@ class mysql {
       close();
       holder_ = std::move(other.holder_);
       alive_ = std::move(other.alive_);
+#ifndef SERVER_STATUS_IN_TRANS
       in_transaction_ = std::exchange(other.in_transaction_, false);
+#endif
       streaming_fetch_ = other.streaming_fetch_;
       max_result_buffer_size_ = other.max_result_buffer_size_;
     }
@@ -547,7 +551,9 @@ class mysql {
     h->conn = std::exchange(guard.conn, nullptr);
     holder_ = std::move(h);
     alive_ = std::make_shared<bool>(true);
+#ifndef SERVER_STATUS_IN_TRANS
     in_transaction_ = false;
+#endif
     streaming_fetch_ = opts.streaming_fetch;
     set_max_result_buffer_size(opts.max_result_buffer_size);
     return {};
@@ -559,7 +565,9 @@ class mysql {
       alive_.reset();
     }
     holder_.reset();
+#ifndef SERVER_STATUS_IN_TRANS
     in_transaction_ = false;
+#endif
   }
 
   void reset_prepared_epoch() {
@@ -597,23 +605,29 @@ class mysql {
 
   [[nodiscard]] result<void> begin() {
     auto r = exec_control_sql("START TRANSACTION");
+#ifndef SERVER_STATUS_IN_TRANS
     if (r) {
       in_transaction_ = true;
     }
+#endif
     return r;
   }
 
   [[nodiscard]] result<void> commit() {
     auto r = exec_control_sql("COMMIT");
+#ifndef SERVER_STATUS_IN_TRANS
     if (r) {
       in_transaction_ = false;
     }
+#endif
     return r;
   }
 
   [[nodiscard]] result<void> rollback() {
     auto r = exec_control_sql("ROLLBACK");
+#ifndef SERVER_STATUS_IN_TRANS
     in_transaction_ = false;
+#endif
     return r;
   }
 
@@ -1151,7 +1165,9 @@ class mysql {
 
   std::shared_ptr<detail::mysql_conn_holder> holder_{};
   std::shared_ptr<bool> alive_{};
+#ifndef SERVER_STATUS_IN_TRANS
   bool in_transaction_{false};
+#endif
   bool streaming_fetch_{false};
   unsigned long max_result_buffer_size_{16UL * 1024UL * 1024UL};
 };
