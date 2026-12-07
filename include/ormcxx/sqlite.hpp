@@ -192,6 +192,7 @@ struct sqlite_options {
   int busy_timeout_ms{5000};
   bool foreign_keys{true};
   bool wal_mode{false};
+  std::string synchronous{};
 };
 
 class sqlite {
@@ -323,6 +324,13 @@ class sqlite {
       return make_error(errc::invalid_argument,
                         "sqlite database path cannot be empty");
     }
+    if (!opts.synchronous.empty() && opts.synchronous != "OFF" &&
+        opts.synchronous != "NORMAL" && opts.synchronous != "FULL" &&
+        opts.synchronous != "EXTRA") {
+      return make_error(errc::invalid_argument,
+                        "invalid sqlite synchronous mode (expected OFF, "
+                        "NORMAL, FULL, or EXTRA)");
+    }
     close();
 
     int flags = SQLITE_OPEN_URI;
@@ -348,6 +356,7 @@ class sqlite {
 
     db_ = raw;
     alive_ = std::make_shared<bool>(true);
+    (void)sqlite3_extended_result_codes(db_, 1);
     if (opts.busy_timeout_ms > 0) {
       (void)sqlite3_busy_timeout(db_, opts.busy_timeout_ms);
     }
@@ -359,6 +368,14 @@ class sqlite {
     }
     if (opts.wal_mode && !opts.read_only) {
       if (auto r = exec_simple("PRAGMA journal_mode = WAL"); !r) {
+        close();
+        return r;
+      }
+    }
+    if (!opts.synchronous.empty() && !opts.read_only) {
+      const std::string pragma =
+          "PRAGMA synchronous = " + opts.synchronous;
+      if (auto r = exec_simple(pragma.c_str()); !r) {
         close();
         return r;
       }
@@ -378,6 +395,10 @@ class sqlite {
   }
 
   [[nodiscard]] bool is_open() const noexcept { return db_ != nullptr; }
+
+  [[nodiscard]] bool in_transaction() const noexcept {
+    return db_ != nullptr && sqlite3_get_autocommit(db_) == 0;
+  }
 
   [[nodiscard]] result<void> ping() {
     if (!db_) {
@@ -432,6 +453,9 @@ class sqlite {
     auto res = execute(sql, params);
     if (!res) {
       return unexpected<error>(std::move(res).error());
+    }
+    if (*res == 0) {
+      return std::int64_t{0};
     }
     return static_cast<std::int64_t>(sqlite3_last_insert_rowid(db_));
   }
@@ -559,11 +583,16 @@ class sqlite {
     if (!bind_res) {
       return unexpected<error>(std::move(bind_res).error());
     }
-    const int rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+    const int before = sqlite3_total_changes(db);
+    int rc = SQLITE_OK;
+    do {
+      rc = sqlite3_step(stmt);
+    } while (rc == SQLITE_ROW);
+    if (rc != SQLITE_DONE) {
       return make_sqlite_error(db, errc::execute_failed, rc, sql);
     }
-    return static_cast<std::uint64_t>(sqlite3_changes(db));
+    const int after = sqlite3_total_changes(db);
+    return static_cast<std::uint64_t>(after >= before ? after - before : 0);
   }
 
   template <typename RowCallback>
@@ -626,6 +655,7 @@ class sqlite {
                           "SQL contains unbound parameter placeholders", 0,
                           std::string(sql));
       }
+      const int before = sqlite3_total_changes(db_);
       int step_rc = SQLITE_OK;
       do {
         step_rc = sqlite3_step(stmt);
@@ -633,7 +663,9 @@ class sqlite {
       if (step_rc != SQLITE_DONE) {
         return make_sqlite_error(db_, errc::execute_failed, step_rc, sql);
       }
-      total_changes += static_cast<std::uint64_t>(sqlite3_changes(db_));
+      const int after = sqlite3_total_changes(db_);
+      total_changes +=
+          static_cast<std::uint64_t>(after >= before ? after - before : 0);
       cursor = tail ? tail : end;
     }
     return total_changes;

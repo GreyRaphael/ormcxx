@@ -205,11 +205,53 @@ TEST_CASE("sqlite connection lifecycle and error handling") {
   CHECK(!empty_path.has_value());
   CHECK(empty_path.error().code == ormcxx::errc::invalid_argument);
 
+  auto bad_sync = ormcxx::sqlite::open(
+      ormcxx::sqlite::options{.path = ":memory:", .synchronous = "INVALID"});
+  CHECK(!bad_sync.has_value());
+  CHECK(bad_sync.error().code == ormcxx::errc::invalid_argument);
+
+  auto ok_sync = ormcxx::sqlite::open(
+      ormcxx::sqlite::options{.path = ":memory:", .synchronous = "NORMAL"});
+  REQUIRE(ok_sync.has_value());
+  CHECK(ok_sync->query_one<int>("PRAGMA synchronous").value().value() == 1);
+
   auto db_res = ormcxx::sqlite::open();
   REQUIRE(db_res.has_value());
   auto db = std::move(*db_res);
   CHECK(db.is_open());
   CHECK(db.ping().has_value());
+
+  // Extended SQLite result code maps unique violation cleanly, and non-DML
+  // execute / ON CONFLICT DO NOTHING do not leak stale changes or rowid.
+  {
+    struct UniqItem {
+      std::int64_t id{};
+      std::string code;
+    };
+    REQUIRE(db.execute("CREATE TABLE uniq_items ("
+                       "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                       "code TEXT NOT NULL UNIQUE)")
+                .has_value());
+    auto id1 = db.backend().execute_insert_id(
+        "INSERT INTO uniq_items(code) VALUES (?)",
+        std::array<ormcxx::sql_value, 1>{std::string("k1")});
+    REQUIRE(id1.has_value());
+    CHECK(*id1 == 1);
+
+    auto select_changes = db.execute("SELECT 1");
+    REQUIRE(select_changes.has_value());
+    CHECK(*select_changes == 0);
+
+    auto ignored = db.backend().execute_insert_id(
+        "INSERT INTO uniq_items(code) VALUES (?) ON CONFLICT(code) DO NOTHING",
+        std::array<ormcxx::sql_value, 1>{std::string("k1")});
+    REQUIRE(ignored.has_value());
+    CHECK(*ignored == 0);
+
+    auto dup = db.execute("INSERT INTO uniq_items(code) VALUES (?)", "k1");
+    CHECK(!dup.has_value());
+    CHECK(dup.error().is_unique_violation());
+  }
 
   auto bad_sql = db.execute("SELECT * FROM missing_table");
   CHECK(!bad_sql.has_value());
@@ -644,11 +686,80 @@ TEST_CASE("connection_pool concurrency and lifetime safety") {
       auto c2 = tiny_pool.acquire();
       CHECK(!c2.has_value());
       CHECK(c2.error().code == ormcxx::errc::pool_exhausted);
+      CHECK(tiny_pool.stats().acquire_timeouts == 1);
 
       dangling_guard = std::move(*c1);
     }
     // tiny_pool already destroyed; dangling_guard destructs safely afterward
     CHECK(dangling_guard->is_open());
+  }
+
+  // Test dirty transaction rollback/discard, LIFO eviction, and pool_stats
+  {
+    ormcxx::connection_pool<ormcxx::sqlite> dirty_pool(
+        ormcxx::pool_options{
+            .min_size = 1,
+            .max_size = 2,
+            .acquire_timeout = std::chrono::milliseconds(500),
+            .max_idle_time = std::chrono::seconds(1),
+            .validate_on_acquire = true,
+        },
+        ormcxx::sqlite::options{.path = tmp_path.string(),
+                                .busy_timeout_ms = 5000,
+                                .synchronous = "NORMAL"});
+    REQUIRE(dirty_pool.init().has_value());
+    const auto before_cnt =
+        (*dirty_pool.acquire())->from<User>().count().value();
+
+    // Case 1: raw BEGIN left uncommitted on return -> rolled back automatically
+    {
+      auto c = dirty_pool.acquire();
+      REQUIRE(c.has_value());
+      REQUIRE((*c)->execute("BEGIN").has_value());
+      CHECK((*c)->in_transaction());
+      REQUIRE((*c)
+                  ->insert(User{0, "dirty_raw", std::nullopt, 99, Status::Active})
+                  .has_value());
+    }
+    {
+      auto c = dirty_pool.acquire();
+      REQUIRE(c.has_value());
+      CHECK(!(*c)->in_transaction());
+      CHECK((*c)->from<User>().count().value() == before_cnt);
+      CHECK(dirty_pool.stats().dirty_discards == 0);
+    }
+
+    // Case 2: active tx object still alive when pooled_connection is returned ->
+    // connection discarded safely without poisoning the pool
+    {
+      std::optional<ormcxx::tx<ormcxx::sqlite>> leaked_tx;
+      {
+        auto c = dirty_pool.acquire();
+        REQUIRE(c.has_value());
+        auto tr = (*c)->begin_transaction();
+        REQUIRE(tr.has_value());
+        leaked_tx.emplace(std::move(*tr));
+      }
+      CHECK(dirty_pool.stats().dirty_discards == 1);
+      CHECK(dirty_pool.idle_count() == 0);
+      auto commit_after_discard = leaked_tx->commit();
+      CHECK(!commit_after_discard.has_value());
+      CHECK(commit_after_discard.error().code == ormcxx::errc::not_connected);
+    }
+
+    // Case 3: max_idle_time eviction purges expired idle connections
+    {
+      auto c = dirty_pool.acquire();
+      REQUIRE(c.has_value());
+    }
+    CHECK(dirty_pool.idle_count() == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+    {
+      auto c = dirty_pool.acquire();
+      REQUIRE(c.has_value());
+      CHECK((*c)->is_open());
+    }
+    CHECK(dirty_pool.stats().total_connections == 1);
   }
 
   std::filesystem::remove(tmp_path);
