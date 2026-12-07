@@ -283,11 +283,4 @@ FetchContent_MakeAvailable(ormcxx)
 target_link_libraries(your_app PRIVATE ormcxx::sqlite)
 ```
 
-作为子项目引入时，`ORMCXX_BUILD_TESTS`、`ORMCXX_BUILD_EXAMPLES` 与 `ORMCXX_ENABLE_SQLITE3` 自动默认为 `OFF`；也可以安装到本地前缀供 `find_package(ormcxx)` 使用：
-
-```bash
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr/local
-cmake --install build
-```
-
-或直接从 [GitHub Releases](https://github.com/GreyRaphael/ormcxx/releases) 下载 `ormcxx-v0.3.0-headers.tar.gz` / `.zip`（解压即得 `third_party/ormcxx/`、`third_party/refl/`、`README.md` 与 `LICENSE`），将 `third_party` 加入头文件搜索路径（`-Ithird_party`）并按需链接数据库驱动（如 `-lsqlite3`、`-lduckdb`）即可零 CMake 引入。
+作为子项目引入时，`ORMCXX_BUILD_TESTS`、`ORMCXX_BUILD_EXAMPLES` 与 `ORMCXX_ENABLE_SQLITE3` 会自动默认为 `OFF`；也可以直接从 [GitHub Releases](https://github.com/GreyRaphael/ormcxx/releases) 下载 `ormcxx-v0.3.0-headers.tar.gz` / `.zip`（解压即得 `third_party/ormcxx/`、`third_party/refl/`、`README.md` 与 `LICENSE`），将 `third_party` 加入头文件搜索路径（`-Ithird_party`）并按需链接数据库驱动（如 `-lsqlite3`、`-lduckdb`）即可零 CMake 引入。
