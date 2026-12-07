@@ -395,6 +395,13 @@ class sqlite {
     }
   }
 
+  void reset_prepared_epoch() {
+    if (alive_) {
+      *alive_ = false;
+      alive_ = std::make_shared<bool>(true);
+    }
+  }
+
   [[nodiscard]] bool is_open() const noexcept { return db_ != nullptr; }
 
   [[nodiscard]] bool in_transaction() const noexcept {

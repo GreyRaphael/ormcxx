@@ -1018,6 +1018,13 @@ class duckdb {
     in_tx_ = false;
   }
 
+  void reset_prepared_epoch() {
+    if (alive_) {
+      *alive_ = false;
+      alive_ = std::make_shared<bool>(true);
+    }
+  }
+
   [[nodiscard]] bool is_open() const noexcept {
     return holder_ != nullptr && holder_->conn != nullptr &&
            holder_->db != nullptr;
@@ -1283,9 +1290,6 @@ class duckdb {
     duckdb_result res{};
     result_guard guard{&res};
     if (duckdb_query(conn_handle(), sql, &res) == DuckDBError) {
-      if (!next_tx_state) {
-        in_tx_ = false;
-      }
       return make_result_error(&res, errc::transaction_failed, sql);
     }
     in_tx_ = next_tx_state;

@@ -23,6 +23,8 @@ struct pool_options {
   std::chrono::milliseconds acquire_timeout{3000};
   std::chrono::seconds max_idle_time{1800};
   bool validate_on_acquire{true};
+  std::chrono::seconds max_lifetime{0};
+  query_observer observer{};
 };
 
 struct pool_stats {
@@ -32,6 +34,7 @@ struct pool_stats {
   std::uint64_t acquire_timeouts{0};
   std::uint64_t validation_failures{0};
   std::uint64_t dirty_discards{0};
+  std::uint64_t lifetime_evictions{0};
 };
 
 template <db_backend Backend>
@@ -39,6 +42,7 @@ class connection_pool {
  private:
   struct idle_entry {
     std::unique_ptr<db<Backend>> conn;
+    std::chrono::steady_clock::time_point created_at;
     std::chrono::steady_clock::time_point last_used;
   };
 
@@ -52,10 +56,11 @@ class connection_pool {
     std::uint64_t acquire_timeouts{0};
     std::uint64_t validation_failures{0};
     std::uint64_t dirty_discards{0};
+    std::uint64_t lifetime_evictions{0};
     bool closed{false};
 
     pool_state(pool_options p, typename Backend::options c)
-        : pool_opts(p), conn_opts(std::move(c)) {
+        : pool_opts(std::move(p)), conn_opts(std::move(c)) {
       if (pool_opts.max_size == 0) {
         pool_opts.max_size = 1;
       }
@@ -81,6 +86,7 @@ class connection_pool {
         release_back();
         conn_ = std::move(other.conn_);
         state_ = std::move(other.state_);
+        created_at_ = other.created_at_;
       }
       return *this;
     }
@@ -99,9 +105,12 @@ class connection_pool {
    private:
     friend class connection_pool;
 
-    pooled_connection(std::unique_ptr<db<Backend>> conn,
-                      std::weak_ptr<pool_state> state) noexcept
-        : conn_(std::move(conn)), state_(std::move(state)) {}
+    pooled_connection(
+        std::unique_ptr<db<Backend>> conn, std::weak_ptr<pool_state> state,
+        std::chrono::steady_clock::time_point created_at) noexcept
+        : conn_(std::move(conn)),
+          state_(std::move(state)),
+          created_at_(created_at) {}
 
     void release_back() noexcept {
       if (!conn_) {
@@ -113,11 +122,36 @@ class connection_pool {
         return;
       }
 
+      conn_->reset_session_for_pool();
+
+      const auto now = std::chrono::steady_clock::now();
+      const bool lifetime_expired =
+          state->pool_opts.max_lifetime.count() > 0 &&
+          (now - created_at_) > state->pool_opts.max_lifetime;
+
       bool dirty = false;
-      if (conn_->is_open() && conn_->in_transaction()) {
-        auto rb = conn_->backend().rollback();
-        if (!rb || conn_->in_transaction()) {
+      if (!lifetime_expired && conn_->is_open()) {
+        if (conn_->has_active_tx()) {
+          // An active tx<Backend> handle outlived the pooled_connection lease.
           dirty = true;
+        }
+        else if (conn_->in_transaction()) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+          try {
+            auto rb = conn_->backend().rollback();
+            if (!rb || conn_->in_transaction()) {
+              dirty = true;
+            }
+          }
+          catch (...) {
+            dirty = true;
+          }
+#else
+          auto rb = conn_->backend().rollback();
+          if (!rb || conn_->in_transaction()) {
+            dirty = true;
+          }
+#endif
         }
       }
 
@@ -131,12 +165,15 @@ class connection_pool {
           ++state->dirty_discards;
           to_destroy = std::move(conn_);
         }
+        else if (lifetime_expired) {
+          ++state->lifetime_evictions;
+          to_destroy = std::move(conn_);
+        }
         else if (!state->closed && conn_->is_open() &&
                  state->idle.size() + state->leased <
                      state->pool_opts.max_size) {
           // Capacity is pre-reserved up to max_size; push_back will not allocate.
-          state->idle.push_back(
-              idle_entry{std::move(conn_), std::chrono::steady_clock::now()});
+          state->idle.push_back(idle_entry{std::move(conn_), created_at_, now});
         }
         else {
           to_destroy = std::move(conn_);
@@ -147,10 +184,12 @@ class connection_pool {
 
     std::unique_ptr<db<Backend>> conn_{};
     std::weak_ptr<pool_state> state_{};
+    std::chrono::steady_clock::time_point created_at_{};
   };
 
   connection_pool(pool_options pool_opts, typename Backend::options conn_opts)
-      : state_(std::make_shared<pool_state>(pool_opts, std::move(conn_opts))) {}
+      : state_(std::make_shared<pool_state>(std::move(pool_opts),
+                                            std::move(conn_opts))) {}
 
   explicit connection_pool(typename Backend::options conn_opts)
       : connection_pool(pool_options{}, std::move(conn_opts)) {}
@@ -166,7 +205,7 @@ class connection_pool {
     if (!state_) {
       return make_error(errc::pool_closed, "connection pool is not active");
     }
-    std::size_t target = 0;
+    std::size_t reserved = 0;
     {
       std::scoped_lock lock(state_->mutex);
       if (state_->closed) {
@@ -174,27 +213,44 @@ class connection_pool {
       }
       const std::size_t current = state_->idle.size() + state_->leased;
       if (current < state_->pool_opts.min_size) {
-        target = state_->pool_opts.min_size - current;
+        reserved = state_->pool_opts.min_size - current;
+        state_->leased += reserved;
       }
     }
 
-    for (std::size_t i = 0; i < target; ++i) {
+    auto release_remaining = [&](std::size_t remaining) noexcept {
+      if (remaining == 0) {
+        return;
+      }
+      {
+        std::scoped_lock lock(state_->mutex);
+        state_->leased =
+            (state_->leased >= remaining) ? (state_->leased - remaining) : 0;
+      }
+      state_->cv.notify_all();
+    };
+
+    for (std::size_t i = 0; i < reserved; ++i) {
       auto conn_res = open_new_connection();
       if (!conn_res) {
+        release_remaining(reserved - i);
         return unexpected<error>(std::move(conn_res).error());
       }
       std::unique_ptr<db<Backend>> extra_destroy;
       bool closed_now = false;
+      const auto now = std::chrono::steady_clock::now();
       {
         std::scoped_lock lock(state_->mutex);
+        if (state_->leased > 0) {
+          --state_->leased;
+        }
         if (state_->closed) {
           closed_now = true;
           extra_destroy = std::move(*conn_res);
         }
         else if (state_->idle.size() + state_->leased <
                  state_->pool_opts.max_size) {
-          state_->idle.push_back(idle_entry{std::move(*conn_res),
-                                            std::chrono::steady_clock::now()});
+          state_->idle.push_back(idle_entry{std::move(*conn_res), now, now});
           state_->cv.notify_one();
         }
         else {
@@ -202,6 +258,8 @@ class connection_pool {
         }
       }
       if (closed_now) {
+        release_remaining(reserved - i - 1);
+        state_->cv.notify_all();
         return make_error(errc::pool_closed, "connection pool is closed");
       }
     }
@@ -216,7 +274,9 @@ class connection_pool {
         std::chrono::steady_clock::now() + state_->pool_opts.acquire_timeout;
 
     std::unique_ptr<db<Backend>> candidate;
+    std::chrono::steady_clock::time_point created_at{};
     bool need_create = false;
+    bool waited = false;
     std::vector<std::unique_ptr<db<Backend>>> to_destroy;
 
     {
@@ -229,12 +289,23 @@ class connection_pool {
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if (state_->pool_opts.max_idle_time.count() > 0) {
+        const bool check_idle = state_->pool_opts.max_idle_time.count() > 0;
+        const bool check_life = state_->pool_opts.max_lifetime.count() > 0;
+        if (check_idle || check_life) {
           std::size_t write_idx = 0;
           for (std::size_t read_idx = 0; read_idx < state_->idle.size();
                ++read_idx) {
-            if ((now - state_->idle[read_idx].last_used) >
-                state_->pool_opts.max_idle_time) {
+            const auto& entry = state_->idle[read_idx];
+            const bool idle_expired =
+                check_idle &&
+                (now - entry.last_used) > state_->pool_opts.max_idle_time;
+            const bool life_expired =
+                check_life &&
+                (now - entry.created_at) > state_->pool_opts.max_lifetime;
+            if (life_expired || idle_expired) {
+              if (life_expired) {
+                ++state_->lifetime_evictions;
+              }
               to_destroy.push_back(std::move(state_->idle[read_idx].conn));
             }
             else {
@@ -250,6 +321,7 @@ class connection_pool {
         if (!state_->idle.empty()) {
           // LIFO reuse keeps hot connections active while cold ones age out.
           candidate = std::move(state_->idle.back().conn);
+          created_at = state_->idle.back().created_at;
           state_->idle.pop_back();
           ++state_->leased;
           break;
@@ -259,6 +331,7 @@ class connection_pool {
           need_create = true;
           break;
         }
+        waited = true;
         if (!state_->cv.wait_until(lock, deadline, [&] {
               return state_->closed || !state_->idle.empty() ||
                      state_->leased < state_->pool_opts.max_size;
@@ -284,15 +357,30 @@ class connection_pool {
     }
 
     if (need_create) {
+      if (waited && state_->pool_opts.acquire_timeout.count() > 0 &&
+          std::chrono::steady_clock::now() >= deadline) {
+        {
+          std::scoped_lock lock(state_->mutex);
+          if (state_->leased > 0) {
+            --state_->leased;
+          }
+          ++state_->acquire_timeouts;
+        }
+        state_->cv.notify_one();
+        return make_error(errc::pool_exhausted,
+                          "timed out waiting for pooled connection");
+      }
       auto fresh = open_new_connection();
       if (!fresh) {
         release_failed_slot();
         return unexpected<error>(std::move(fresh).error());
       }
       candidate = std::move(*fresh);
+      created_at = std::chrono::steady_clock::now();
     }
 
     bool closed_now = false;
+    query_observer pool_obs{};
     {
       std::scoped_lock lock(state_->mutex);
       if (state_->closed) {
@@ -301,14 +389,20 @@ class connection_pool {
         }
         closed_now = true;
       }
+      else {
+        pool_obs = state_->pool_opts.observer;
+      }
     }
     if (closed_now) {
       state_->cv.notify_one();
       candidate.reset();
       return make_error(errc::pool_closed, "connection pool is closed");
     }
+    if (pool_obs) {
+      candidate->set_query_observer(std::move(pool_obs));
+    }
 
-    return pooled_connection(std::move(candidate), state_);
+    return pooled_connection(std::move(candidate), state_, created_at);
   }
 
   void close() noexcept {
@@ -353,6 +447,7 @@ class connection_pool {
         .acquire_timeouts = state_->acquire_timeouts,
         .validation_failures = state_->validation_failures,
         .dirty_discards = state_->dirty_discards,
+        .lifetime_evictions = state_->lifetime_evictions,
     };
   }
 

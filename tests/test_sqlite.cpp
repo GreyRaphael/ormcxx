@@ -796,6 +796,89 @@ TEST_CASE("connection_pool concurrency and lifetime safety") {
     CHECK(dirty_pool.stats().total_connections == 1);
   }
 
+  // Case 4: prepared statement epoch invalidation, observer reset + pool observer,
+  // max_lifetime eviction, and concurrent init() bound by max_size
+  {
+    std::atomic<int> pool_obs_calls{0};
+    ormcxx::connection_pool<ormcxx::sqlite> hardened_pool(
+        ormcxx::pool_options{
+            .min_size = 1,
+            .max_size = 2,
+            .acquire_timeout = std::chrono::milliseconds(1000),
+            .max_idle_time = std::chrono::seconds(60),
+            .validate_on_acquire = true,
+            .max_lifetime = std::chrono::seconds(1),
+            .observer =
+                [&](const ormcxx::query_event&) {
+                  pool_obs_calls.fetch_add(1, std::memory_order_relaxed);
+                },
+        },
+        ormcxx::sqlite::options{.path = tmp_path.string(),
+                                .busy_timeout_ms = 5000});
+    REQUIRE(hardened_pool.init().has_value());
+
+    std::optional<ormcxx::prepared_query<
+        ormcxx::sqlite, User, std::tuple<std::string>>>
+        leaked_pq;
+    int borrower_a_obs_calls = 0;
+    {
+      auto c = hardened_pool.acquire();
+      REQUIRE(c.has_value());
+      (*c)->set_query_observer(
+          [&](const ormcxx::query_event&) { ++borrower_a_obs_calls; });
+      auto pq_res = (*c)->prepare(
+          (*c)->from<User>().where(ormcxx::col<&User::name> ==
+                                   ormcxx::arg<std::string>));
+      REQUIRE(pq_res.has_value());
+      leaked_pq.emplace(std::move(*pq_res));
+      CHECK((*c)->from<User>().count().value() >= 0);
+    }
+    CHECK(borrower_a_obs_calls == 1);
+
+    // Borrower B acquires the same connection: A's prepared statement must be
+    // invalidated (epoch bump) and A's local observer must be cleared!
+    {
+      auto c2 = hardened_pool.acquire();
+      REQUIRE(c2.has_value());
+      auto stale_res = leaked_pq->all("nobody");
+      CHECK(!stale_res.has_value());
+      CHECK(stale_res.error().code == ormcxx::errc::not_connected);
+
+      CHECK((*c2)->from<User>().count().value() >= 0);
+      CHECK(borrower_a_obs_calls == 1);
+      CHECK(pool_obs_calls.load() == 1);
+    }
+
+    // max_lifetime eviction on return/re-acquire after >1s even for hot reuse
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    {
+      auto c3 = hardened_pool.acquire();
+      REQUIRE(c3.has_value());
+      CHECK((*c3)->is_open());
+    }
+    CHECK(hardened_pool.stats().lifetime_evictions >= 1);
+
+    // Concurrent init() + acquire() never exceeds max_size
+    ormcxx::connection_pool<ormcxx::sqlite> race_pool(
+        ormcxx::pool_options{.min_size = 2, .max_size = 2},
+        ormcxx::sqlite::options{.path = tmp_path.string(),
+                                .busy_timeout_ms = 5000});
+    std::vector<std::thread> init_threads;
+    for (int i = 0; i < 4; ++i) {
+      init_threads.emplace_back([&]() {
+        (void)race_pool.init();
+        auto h = race_pool.acquire();
+        if (h) {
+          (void)(*h)->ping();
+        }
+      });
+    }
+    for (auto& t : init_threads) {
+      t.join();
+    }
+    CHECK(race_pool.size() <= 2);
+  }
+
   std::filesystem::remove(tmp_path);
   std::filesystem::remove(tmp_path.string() + "-wal");
   std::filesystem::remove(tmp_path.string() + "-shm");

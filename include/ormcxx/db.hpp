@@ -514,6 +514,9 @@ class db;
 template <db_backend Backend>
 class tx;
 
+template <db_backend Backend>
+class connection_pool;
+
 namespace detail {
 
 template <db_backend Backend>
@@ -521,6 +524,7 @@ struct db_state {
   Backend backend{};
   bool active_tx{false};
   query_observer observer{};
+  std::shared_ptr<bool> session_epoch{std::make_shared<bool>(true)};
 };
 
 template <typename Derived, db_backend Backend>
@@ -1256,8 +1260,11 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
       return make_error(errc::not_connected,
                         "database connection is no longer open");
     }
-    s->active_tx = false;
-    return s->backend.rollback();
+    auto r = s->backend.rollback();
+    if (r) {
+      s->active_tx = false;
+    }
+    return r;
   }
 
   [[nodiscard]] bool is_active() const noexcept {
@@ -1279,10 +1286,24 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
     if (active_) {
       active_ = false;
       if (auto s = state_.lock()) {
-        if (s->backend.is_open()) {
-          (void)s->backend.rollback();
+        if (!s->backend.is_open()) {
+          s->active_tx = false;
         }
-        s->active_tx = false;
+        else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+          try {
+            if (s->backend.rollback()) {
+              s->active_tx = false;
+            }
+          }
+          catch (...) {
+          }
+#else
+          if (s->backend.rollback()) {
+            s->active_tx = false;
+          }
+#endif
+        }
       }
     }
     state_.reset();
@@ -1339,9 +1360,41 @@ class db : public detail::executor_base<db<Backend>, Backend> {
 
   void close() noexcept {
     if (state_) {
+      if (state_->session_epoch) {
+        *state_->session_epoch = false;
+      }
       state_->backend.close();
       state_->active_tx = false;
     }
+  }
+
+  void reset_session_for_pool() noexcept {
+    if (!state_) {
+      return;
+    }
+    state_->observer = nullptr;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+      if (state_->session_epoch) {
+        *state_->session_epoch = false;
+      }
+      state_->session_epoch = std::make_shared<bool>(true);
+      if constexpr (requires(Backend& b) { b.reset_prepared_epoch(); }) {
+        state_->backend.reset_prepared_epoch();
+      }
+    }
+    catch (...) {
+      close();
+    }
+#else
+    if (state_->session_epoch) {
+      *state_->session_epoch = false;
+    }
+    state_->session_epoch = std::make_shared<bool>(true);
+    if constexpr (requires(Backend& b) { b.reset_prepared_epoch(); }) {
+      state_->backend.reset_prepared_epoch();
+    }
+#endif
   }
 
   [[nodiscard]] bool is_open() const noexcept {
@@ -1459,6 +1512,12 @@ class db : public detail::executor_base<db<Backend>, Backend> {
  private:
   friend Backend;
   friend class detail::executor_base<db<Backend>, Backend>;
+  template <db_backend B>
+  friend class connection_pool;
+
+  [[nodiscard]] bool has_active_tx() const noexcept {
+    return state_ != nullptr && state_->active_tx;
+  }
 
   explicit db(Backend&& backend)
       : state_(std::make_shared<detail::db_state<Backend>>(

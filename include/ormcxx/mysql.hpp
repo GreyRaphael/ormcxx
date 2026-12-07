@@ -480,6 +480,13 @@ class mysql {
     in_transaction_ = false;
   }
 
+  void reset_prepared_epoch() {
+    if (alive_) {
+      *alive_ = false;
+      alive_ = std::make_shared<bool>(true);
+    }
+  }
+
   [[nodiscard]] bool is_open() const noexcept {
     return holder_ != nullptr && holder_->conn != nullptr;
   }
