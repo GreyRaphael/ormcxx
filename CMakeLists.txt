@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ormcxx VERSION 0.3.0 LANGUAGES CXX)
+project(ormcxx VERSION 1.0.0 LANGUAGES CXX)
 
 # Options
 string(COMPARE EQUAL "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" ORMCXX_IS_TOP_LEVEL)
