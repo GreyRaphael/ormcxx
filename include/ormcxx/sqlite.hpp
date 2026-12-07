@@ -351,7 +351,8 @@ class sqlite {
       if (raw) {
         sqlite3_close_v2(raw);
       }
-      return make_error(errc::connection_failed, std::move(msg), rc);
+      return make_error(errc::connection_failed, std::move(msg), rc, {}, {},
+                        dialect_kind::sqlite);
     }
 
     db_ = raw;
@@ -538,7 +539,7 @@ class sqlite {
       sqlite3* db, errc code, int rc, std::string_view sql) {
     const char* msg = db ? sqlite3_errmsg(db) : sqlite3_errstr(rc);
     return make_error(code, msg ? std::string(msg) : std::string{}, rc,
-                      std::string(sql));
+                      std::string(sql), {}, dialect_kind::sqlite);
   }
 
   [[nodiscard]] result<void> exec_simple(const char* sql) {
@@ -552,7 +553,8 @@ class sqlite {
       if (errmsg) {
         sqlite3_free(errmsg);
       }
-      return make_error(errc::transaction_failed, std::move(msg), rc, sql);
+      return make_error(errc::transaction_failed, std::move(msg), rc, sql, {},
+                        dialect_kind::sqlite);
     }
     return {};
   }
@@ -734,7 +736,7 @@ class sqlite {
       if (rc != SQLITE_OK) {
         if (!extra_msg.empty()) {
           return make_error(errc::bind_failed, std::move(extra_msg), rc,
-                            std::string(sql));
+                            std::string(sql), {}, dialect_kind::sqlite);
         }
         return make_sqlite_error(db, errc::bind_failed, rc, sql);
       }

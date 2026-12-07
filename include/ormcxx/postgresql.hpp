@@ -377,7 +377,8 @@ class postgresql {
       if (raw) {
         PQfinish(raw);
       }
-      return make_error(errc::connection_failed, std::move(msg));
+      return make_error(errc::connection_failed, std::move(msg), 0, {}, {},
+                        dialect_kind::postgresql);
     }
 
     conn_ = raw;
@@ -629,7 +630,7 @@ class postgresql {
                                                          std::string_view sql) {
     const char* msg = conn ? PQerrorMessage(conn) : "postgresql error";
     return make_error(code, msg ? std::string(msg) : std::string{}, 0,
-                      std::string(sql));
+                      std::string(sql), {}, dialect_kind::postgresql);
   }
 
   [[nodiscard]] static unexpected<error> make_result_error(
@@ -641,7 +642,8 @@ class postgresql {
     const char* st = PQresultErrorField(res, PG_DIAG_SQLSTATE);
     return make_error(code, msg ? std::string(msg) : std::string{},
                       static_cast<int>(PQresultStatus(res)), std::string(sql),
-                      st ? std::string(st) : std::string{});
+                      st ? std::string(st) : std::string{},
+                      dialect_kind::postgresql);
   }
 
   [[nodiscard]] result<void> exec_tx(const char* sql) {
@@ -686,23 +688,15 @@ class postgresql {
 
     struct drain_guard {
       PGconn* c{nullptr};
-      bool cancel_on_exit{false};
       ~drain_guard() {
         if (!c) {
           return;
-        }
-        if (cancel_on_exit) {
-          if (PGcancel* cancel = PQgetCancel(c)) {
-            char errbuf[256];
-            (void)PQcancel(cancel, errbuf, sizeof(errbuf));
-            PQfreeCancel(cancel);
-          }
         }
         while (PGresult* rem = PQgetResult(c)) {
           PQclear(rem);
         }
       }
-    } dguard{conn, false};
+    } dguard{conn};
 
     bool had_result = false;
     while (PGresult* res = PQgetResult(conn)) {
@@ -713,12 +707,10 @@ class postgresql {
         detail::pg_row_reader reader(res, 0);
         auto rr = on_row(reader);
         if (!rr) {
-          dguard.cancel_on_exit = true;
           return unexpected<error>(std::move(rr).error());
         }
         if constexpr (std::same_as<decltype(rr), result<bool>>) {
           if (!*rr) {
-            dguard.cancel_on_exit = true;
             return {};
           }
         }

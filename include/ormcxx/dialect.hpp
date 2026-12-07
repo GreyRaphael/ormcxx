@@ -15,8 +15,6 @@
 
 namespace ormcxx {
 
-enum class dialect_kind { sqlite, mysql, postgresql, duckdb };
-
 [[nodiscard]] constexpr bool uses_dollar_placeholders(
     dialect_kind d) noexcept {
   return d == dialect_kind::postgresql || d == dialect_kind::duckdb;

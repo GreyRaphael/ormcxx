@@ -408,7 +408,8 @@ class mysql {
 
     MYSQL* raw = mysql_init(nullptr);
     if (!raw) {
-      return make_error(errc::connection_failed, "mysql_init failed");
+      return make_error(errc::connection_failed, "mysql_init failed", 0, {}, {},
+                        dialect_kind::mysql);
     }
     conn_guard guard{raw};
 
@@ -717,7 +718,8 @@ class mysql {
     const char* msg = mysql_error(conn);
     return make_error(code, msg ? std::string(msg) : std::string{},
                       static_cast<int>(err_no), std::string(sql),
-                      extract_sqlstate(mysql_sqlstate(conn)));
+                      extract_sqlstate(mysql_sqlstate(conn)),
+                      dialect_kind::mysql);
   }
 
   [[nodiscard]] static unexpected<error> make_stmt_error(MYSQL_STMT* stmt,
@@ -727,7 +729,8 @@ class mysql {
     const char* msg = mysql_stmt_error(stmt);
     return make_error(code, msg ? std::string(msg) : std::string{},
                       static_cast<int>(err_no), std::string(sql),
-                      extract_sqlstate(mysql_stmt_sqlstate(stmt)));
+                      extract_sqlstate(mysql_stmt_sqlstate(stmt)),
+                      dialect_kind::mysql);
   }
 
   [[nodiscard]] result<void> exec_control_sql(const char* sql) {

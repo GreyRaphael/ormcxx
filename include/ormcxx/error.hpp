@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -9,6 +10,8 @@
 #include "ormcxx/expected.hpp"
 
 namespace ormcxx {
+
+enum class dialect_kind { sqlite, mysql, postgresql, duckdb };
 
 enum class errc : std::uint16_t {
   ok = 0,
@@ -76,23 +79,67 @@ struct error {
   std::string message{};
   std::string sql{};
   std::string sqlstate{};
+  std::optional<dialect_kind> dialect{std::nullopt};
 
   [[nodiscard]] constexpr bool ok() const noexcept { return code == errc::ok; }
 
   [[nodiscard]] bool is_unique_violation() const noexcept {
-    return sqlstate == "23505" || native_code == 1062 || native_code == 1169 ||
-           native_code == 2067 || native_code == 1555;
+    if (sqlstate == "23505") {
+      return true;
+    }
+    if (!dialect || *dialect == dialect_kind::mysql) {
+      if (native_code == 1062 || native_code == 1169) {
+        return true;
+      }
+    }
+    if (!dialect || *dialect == dialect_kind::sqlite) {
+      if (native_code == 2067 || native_code == 1555) {
+        return true;
+      }
+    }
+    return false;
   }
 
   [[nodiscard]] bool is_serialization_or_deadlock() const noexcept {
-    return sqlstate == "40001" || sqlstate == "40P01" || native_code == 1213 ||
-           native_code == 1205 || native_code == 5 || native_code == 6;
+    if (sqlstate == "40001" || sqlstate == "40P01") {
+      return true;
+    }
+    if (!dialect || *dialect == dialect_kind::mysql) {
+      if (native_code == 1213 || native_code == 1205) {
+        return true;
+      }
+    }
+    if (dialect && *dialect == dialect_kind::sqlite) {
+      return native_code > 0 &&
+             ((native_code & 0xFF) == 5 || (native_code & 0xFF) == 6);
+    }
+    if (!dialect) {
+      if (native_code == 5 || native_code == 6 || native_code == 261 ||
+          native_code == 517 || native_code == 773 || native_code == 262 ||
+          native_code == 518) {
+        return true;
+      }
+    }
+    return false;
   }
 
   [[nodiscard]] bool is_connection_error() const noexcept {
-    return code == errc::not_connected || code == errc::connection_failed ||
-           sqlstate.starts_with("08") || native_code == 2002 ||
-           native_code == 2003 || native_code == 2006 || native_code == 2013;
+    if (code == errc::not_connected || code == errc::connection_failed ||
+        sqlstate.starts_with("08")) {
+      return true;
+    }
+    if (!dialect || *dialect == dialect_kind::postgresql) {
+      if (sqlstate == "57P01" || sqlstate == "57P02" || sqlstate == "57P03") {
+        return true;
+      }
+    }
+    if (!dialect || *dialect == dialect_kind::mysql) {
+      if (native_code == 2002 || native_code == 2003 || native_code == 2006 ||
+          native_code == 2013) {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool operator==(const error&) const noexcept = default;
@@ -140,13 +187,12 @@ struct error {
   }
 };
 
-[[nodiscard]] inline unexpected<error> make_error(errc code,
-                                                  std::string message = {},
-                                                  int native_code = 0,
-                                                  std::string sql = {},
-                                                  std::string sqlstate = {}) {
+[[nodiscard]] inline unexpected<error> make_error(
+    errc code, std::string message = {}, int native_code = 0,
+    std::string sql = {}, std::string sqlstate = {},
+    std::optional<dialect_kind> dialect = std::nullopt) {
   return unexpected<error>(error{code, native_code, std::move(message),
-                                 std::move(sql), std::move(sqlstate)});
+                                 std::move(sql), std::move(sqlstate), dialect});
 }
 
 template <typename T = void>

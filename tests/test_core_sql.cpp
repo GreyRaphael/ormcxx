@@ -314,6 +314,36 @@ TEST_CASE("expected and error behavior") {
             .error()
             .is_connection_error());
 
+  // Dialect-isolated error classification and SQLite extended busy codes
+  CHECK(!ormcxx::make_error(ormcxx::errc::execute_failed, "bad resp", 5, {}, {},
+                            ormcxx::dialect_kind::postgresql)
+             .error()
+             .is_serialization_or_deadlock());
+  CHECK(!ormcxx::make_error(ormcxx::errc::execute_failed, "nonfatal", 6, {}, {},
+                            ormcxx::dialect_kind::postgresql)
+             .error()
+             .is_serialization_or_deadlock());
+  CHECK(ormcxx::make_error(ormcxx::errc::execute_failed, "busy snapshot", 517,
+                           {}, {}, ormcxx::dialect_kind::sqlite)
+            .error()
+            .is_serialization_or_deadlock());
+  CHECK(ormcxx::make_error(ormcxx::errc::execute_failed, "busy recovery", 261,
+                           {}, {}, ormcxx::dialect_kind::sqlite)
+            .error()
+            .is_serialization_or_deadlock());
+  CHECK(ormcxx::make_error(ormcxx::errc::execute_failed, "locked cache", 262,
+                           {}, {}, ormcxx::dialect_kind::sqlite)
+            .error()
+            .is_serialization_or_deadlock());
+  CHECK(!ormcxx::make_error(ormcxx::errc::execute_failed, "mysql 1555", 1555,
+                            {}, {}, ormcxx::dialect_kind::mysql)
+             .error()
+             .is_unique_violation());
+  CHECK(ormcxx::make_error(ormcxx::errc::execute_failed, "pg admin shutdown",
+                           0, {}, "57P01", ormcxx::dialect_kind::postgresql)
+            .error()
+            .is_connection_error());
+
   // expected<T, E> & expected<void, E> swap, assignment, and const&& monadics
   ormcxx::expected<std::string, ormcxx::error> sa{std::string("ok")};
   ormcxx::expected<std::string, ormcxx::error> sb{

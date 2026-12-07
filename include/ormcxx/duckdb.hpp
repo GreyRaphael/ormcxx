@@ -117,7 +117,8 @@ class duckdb_instance_registry {
     duckdb_config cfg = nullptr;
     if (duckdb_create_config(&cfg) == DuckDBError || !cfg) {
       return make_error(errc::connection_failed,
-                        "duckdb_create_config failed");
+                        "duckdb_create_config failed", 0, {}, {},
+                        dialect_kind::duckdb);
     }
     cfg_guard.cfg = cfg;
     if (read_only &&
@@ -197,7 +198,8 @@ class duckdb_instance_registry {
       if (raw) {
         duckdb_close(&raw);
       }
-      return make_error(errc::connection_failed, std::move(msg));
+      return make_error(errc::connection_failed, std::move(msg), 0, {}, {},
+                        dialect_kind::duckdb);
     }
 
     raw_db_guard guard{raw};
@@ -238,7 +240,8 @@ class duckdb_instance_registry {
       if (raw) {
         duckdb_close(&raw);
       }
-      return make_error(errc::connection_failed, std::move(msg));
+      return make_error(errc::connection_failed, std::move(msg), 0, {}, {},
+                        dialect_kind::duckdb);
     }
     raw_db_guard guard{raw};
     auto deleter = [](duckdb_instance* ptr) noexcept {
@@ -1244,7 +1247,8 @@ class duckdb {
     duckdb_connection raw_conn = nullptr;
     if (duckdb_connect(inst->handle, &raw_conn) == DuckDBError || !raw_conn) {
       return make_error(errc::connection_failed,
-                        "duckdb_connect failed to open session");
+                        "duckdb_connect failed to open session", 0, {}, {},
+                        dialect_kind::duckdb);
     }
     conn_guard cguard{raw_conn};
     auto h = std::make_shared<detail::duckdb_conn_holder>();
@@ -1269,7 +1273,7 @@ class duckdb {
       duckdb_result* res, errc code, std::string_view sql) {
     const char* msg = res ? duckdb_result_error(res) : nullptr;
     return make_error(code, msg ? std::string(msg) : std::string("DuckDB error"),
-                      0, std::string(sql));
+                      0, std::string(sql), {}, dialect_kind::duckdb);
   }
 
   [[nodiscard]] result<void> exec_tx(const char* sql, bool next_tx_state) {
@@ -1297,7 +1301,7 @@ class duckdb {
       auto err = make_error(
           errc::prepare_failed,
           msg ? std::string(msg) : std::string("duckdb_prepare failed"), 0,
-          sql_str);
+          sql_str, {}, dialect_kind::duckdb);
       if (stmt) {
         duckdb_destroy_prepare(&stmt);
       }

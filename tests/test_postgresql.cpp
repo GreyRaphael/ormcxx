@@ -200,6 +200,38 @@ TEST_CASE("postgresql end-to-end integration") {
   CHECK(!tx_res.has_value());
   CHECK(db.from<Ledger>().count().value() == 1);
 
+  // Early-stop query_one / each() inside an active transaction must not abort tx
+  auto tx_early = db.transaction([&](auto& tx) -> ormcxx::result<void> {
+    auto first_acc =
+        tx.query_one<Account>("SELECT id, name, email, active, role, balance, "
+                              "payload, created_date FROM ormcxx_test_accounts "
+                              "ORDER BY id");
+    ORMCXX_REQUIRE_OK(first_acc);
+    REQUIRE(first_acc->has_value());
+
+    std::size_t seen = 0;
+    auto each_res = tx.query_each<std::int64_t>(
+        "SELECT id FROM ormcxx_test_accounts ORDER BY id",
+        [&](std::int64_t) -> bool {
+          ++seen;
+          return false;
+        });
+    ORMCXX_REQUIRE_OK(each_res);
+    CHECK(seen == 1);
+
+    auto after_early = tx.execute(
+        "UPDATE ormcxx_test_ledgers SET amount = amount + 50 WHERE account_id = ?",
+        *id1);
+    ORMCXX_REQUIRE_OK(after_early);
+    CHECK(*after_early == 1);
+    return {};
+  });
+  ORMCXX_REQUIRE_OK(tx_early);
+  auto updated_sum =
+      db.select(ormcxx::sum(col<&Ledger::amount>)).from<Ledger>().scalar();
+  ORMCXX_REQUIRE_OK(updated_sum);
+  CHECK(*updated_sum == 350);
+
   ORMCXX_REQUIRE_OK(db.erase<Ledger>(1));
 
   ormcxx::connection_pool<ormcxx::postgresql> pool(
