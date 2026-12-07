@@ -952,6 +952,83 @@ TEST_CASE("fluent DSL parameterized SQL generation") {
     REQUIRE(having_cnt.has_value());
     CHECK(having_cnt->sql.find("FROM (SELECT 1 FROM \"orders\" HAVING "
                                "(COUNT(*) > $1))") != std::string::npos);
+
+    // SELECT DISTINCT, preservation across clauses, and DISTINCT count subquery
+    auto dist_entity =
+        ormcxx::from<User>().distinct().to_sql(ormcxx::dialect_kind::sqlite);
+    REQUIRE(dist_entity.has_value());
+    CHECK(dist_entity->sql.starts_with("SELECT DISTINCT "));
+
+    auto dist_proj =
+        ormcxx::select(col<&User::username>)
+            .from<User>()
+            .distinct()
+            .join<Order>(col<&User::id> == col<&Order::user_id>)
+            .where(col<&Order::amount> > 10)
+            .to_sql(ormcxx::dialect_kind::postgresql);
+    REQUIRE(dist_proj.has_value());
+    CHECK(dist_proj->sql ==
+          "SELECT DISTINCT \"users\".\"user_name\" FROM \"users\" "
+          "INNER JOIN \"orders\" ON (\"users\".\"id\" = \"orders\".\"user_id\") "
+          "WHERE (\"orders\".\"amount\" > $1)");
+
+    auto dist_cnt =
+        ormcxx::select(col<&User::id>, col<&Order::id>)
+            .from<User>()
+            .distinct()
+            .join<Order>(col<&User::id> == col<&Order::user_id>)
+            .where(col<&Order::amount> > 10)
+            .to_count_sql(ormcxx::dialect_kind::postgresql);
+    REQUIRE(dist_cnt.has_value());
+    CHECK(dist_cnt->sql ==
+          "SELECT COUNT(*) FROM (SELECT DISTINCT \"users\".\"id\" AS \"_c0\", "
+          "\"orders\".\"id\" AS \"_c1\" FROM \"users\" INNER JOIN \"orders\" "
+          "ON (\"users\".\"id\" = \"orders\".\"user_id\") "
+          "WHERE (\"orders\".\"amount\" > $1)) AS \"_ormcxx_cnt\"");
+    REQUIRE(dist_cnt->params.size() == 1);
+    CHECK(std::get<std::int64_t>(dist_cnt->params[0]) == 10);
+
+    // Aggregate ORDER BY
+    auto agg_ord =
+        ormcxx::select(col<&User::username>, ormcxx::count(),
+                       ormcxx::sum(col<&Order::amount>))
+            .from<User>()
+            .inner_join<Order>(col<&User::id> == col<&Order::user_id>)
+            .group_by<&User::username>()
+            .order_by(ormcxx::sum(col<&Order::amount>).desc(),
+                      ormcxx::count().desc(), col<&User::username>.asc())
+            .to_sql(ormcxx::dialect_kind::postgresql);
+    REQUIRE(agg_ord.has_value());
+    CHECK(agg_ord->sql ==
+          "SELECT \"users\".\"user_name\", COUNT(*), SUM(\"orders\".\"amount\") "
+          "FROM \"users\" INNER JOIN \"orders\" ON (\"users\".\"id\" = "
+          "\"orders\".\"user_id\") GROUP BY \"users\".\"user_name\" "
+          "ORDER BY SUM(\"orders\".\"amount\") DESC, COUNT(*) DESC, "
+          "\"users\".\"user_name\" ASC");
+    static_assert(constraint_probes::can_order_by<
+                  User, decltype(ormcxx::count().desc())>);
+    static_assert(!constraint_probes::can_order_by<
+                  User, decltype(ormcxx::sum(col<&Order::amount>).desc())>);
+
+    // LEFT JOIN nullable column projection
+    auto left_q =
+        ormcxx::select(col<&User::username>,
+                       ormcxx::nullable(col<&Order::amount>),
+                       ormcxx::nullable(col<&User::email>))
+            .from<User>()
+            .left_join<Order>(col<&User::id> == col<&Order::user_id>);
+    static_assert(std::same_as<
+                  typename decltype(left_q)::row_type,
+                  std::tuple<std::string, std::optional<std::int64_t>,
+                             std::optional<std::string>>>);
+    static_assert(!constraint_probes::can_select_from_to_sql<
+                  decltype(ormcxx::nullable(col<&Order::amount>)), User>);
+    auto left_sql = left_q.to_sql(ormcxx::dialect_kind::sqlite);
+    REQUIRE(left_sql.has_value());
+    CHECK(left_sql->sql ==
+          "SELECT \"users\".\"user_name\", \"orders\".\"amount\", "
+          "\"users\".\"email\" FROM \"users\" LEFT JOIN \"orders\" "
+          "ON (\"users\".\"id\" = \"orders\".\"user_id\")");
   }
 
   SUBCASE("update_query, remove_query, and find_by_pk SQL") {

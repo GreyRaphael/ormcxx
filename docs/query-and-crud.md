@@ -81,9 +81,9 @@ auto cnt = db.from<User>().where(col<&User::age> >= 18).count();
 - **比较运算**：`==`、`!=`、`<`、`<=`、`>`、`>=`
 - **逻辑组合**：`&&`、`||`、`!`
 - **集合与区间**：`.in(range)`、`.not_in(range)`、`.between(low, high)`（支持字面量、`param` 与 `arg<T>`）、`.like(pat)`、`.not_like(pat)`、`.is_null()`、`.is_not_null()`
-- **连接**：`.inner_join<Order>(col<&User::id> == col<&Order::user_id>)`、`.left_join<...>(...)`、`.right_join<...>(...)`（`.join` 等价于 `.inner_join`）
-- **投影与聚合**：`ormcxx::select(col<&User::name>, ormcxx::count(), ormcxx::sum(col<&Order::amount>), ormcxx::avg(...), ormcxx::min(...), ormcxx::max(...), ormcxx::count_distinct(...))`
-- **分组排序**：`.group_by<&User::name>()`（或 `.group_by(col<&User::name>)`）、`.having(...)`、`.order_by<&T::f>(ormcxx::asc / ormcxx::desc)`、`.order_by<&T::a, &T::b>()`、`.order_by(col<&T::a>.desc(), col<&T::b>)`
+- **连接**：`.inner_join<Order>(col<&User::id> == col<&Order::user_id>)`、`.left_join<...>(...)`、`.right_join<...>(...)`（`.join` 等价于 `.inner_join`）；对于 `LEFT JOIN` 右侧可能为 `NULL` 的非空列，可使用 `ormcxx::nullable(col<&Order::amount>)` 将投影行字段自动提升为 `std::optional<T>`
+- **去重与投影/聚合**：`.distinct()`（`.distinct().count()` 会自动包装去重子查询准确计数）；`ormcxx::select(col<&User::name>, ormcxx::nullable(col<&Order::amount>), ormcxx::count(), ormcxx::sum(col<&Order::amount>), ormcxx::avg(...), ormcxx::min(...), ormcxx::max(...), ormcxx::count_distinct(...))`
+- **分组排序**：`.group_by<&User::name>()`（或 `.group_by(col<&User::name>)`）、`.having(...)`、`.order_by<&T::f>(ormcxx::asc / ormcxx::desc)`、`.order_by<&T::a, &T::b>()`、`.order_by(col<&T::a>.desc(), col<&T::b>)`，以及聚合排序（如 `.order_by(ormcxx::sum(col<&Order::amount>).desc(), ormcxx::count().desc())`）
 - **单列标量提取**：`.scalar_opt()`（返回 `result<std::optional<T>>`，清晰区分空结果集与 `0`/空串）与 `.scalar()`（如 `db.select(ormcxx::count()).from<Order>().scalar()`，均自动附加 `LIMIT 1`）
 
 ### 链式更新与删除
@@ -117,7 +117,7 @@ auto built = ormcxx::from<User>()
 
 逐行解码并回调，避免在 C++ 侧构建整表 `std::vector<RowT>`：
 
-- **SQLite3 / DuckDB / PostgreSQL**：底层均采用逐行/分块原生流式读取（PostgreSQL 使用 `PQsetSingleRowMode` 并在提前停止时自动 `PQcancel` + 排空连接管道），返回 `false` 或错误会立即中止后续读取。
+- **SQLite3 / DuckDB / PostgreSQL**：底层均采用逐行/分块原生流式读取（PostgreSQL 使用 `PQsetSingleRowMode`，并在提前停止时安全排空剩余结果集而不中断当前事务），返回 `false` 或错误会立即中止后续读取。
 - **MySQL**：默认使用 `mysql_stmt_store_result` 缓冲以兼容常规连接复用；如需大表低内存逐行拉取，可在 `mysql::options` 中设置 `.streaming_fetch = true`。
 
 ```cpp
@@ -149,8 +149,8 @@ db.query_each<std::tuple<std::int64_t, std::string>>(
 
 ### 编译期防呆校验
 
-- **跨表作用域校验**：在 `where()`、`having()`、`order_by()`、`group_by()`、`inner_join(...).on` 以及 `select(...)` 的终结调用中，若引用了未出现在 `FROM` / `JOIN` 列表中的表列，编译期直接拒绝。
-- **参数数量与类型校验**：使用 `ormcxx::arg<T>` 或 `col<&T::f>.param()` 声明延迟参数时，执行时传入的参数个数或类型若与签名不符，会在编译期触发 `requires matching_params<...>` 失败。
+- **跨表作用域校验**：在 `where()`、`having()`、`order_by()`、`group_by()`、`inner_join(...).on` 以及 `select(...)` 的终结调用中，若引用了未出现在 `FROM` / `JOIN` 列表中的表列（含聚合与 `nullable(...)` 投影），编译期直接拒绝。
+- **参数与空值类型校验**：使用 `ormcxx::arg<T>` 或 `col<&T::f>.param()` 声明延迟参数时，执行参数个数或类型不匹配会在编译期触发 `requires matching_params<...>` 失败；同时非 `std::optional<T>` 列在编译期拒绝接收 `std::optional<...>` 比较或赋值参数，防止隐式丢失空值语义。
 
 ### 强类型预编译语句
 
@@ -182,7 +182,7 @@ if (cmd) {
 }
 ```
 
-- `prepared_query` / `prepared_command` 为 move-only 对象，内部持有连接存活令牌与句柄引用；即使 `db` 提前 `close()` 或析构，后续调用也会安全返回 `errc::not_connected` 并正确清理底层语句资源，不会产生 UAF 或内存泄漏。
+- `prepared_query` / `prepared_command` 为 move-only 对象，内部持有连接存活令牌与会话纪元（session epoch），同时接入 `db.set_query_observer(...)` 耗时观测；当 `db` 提前 `close()`、析构或归还至 `connection_pool` 重置纪元后，旧语句的后续调用均会安全返回 `errc::not_connected` 并正确清理底层资源，杜绝 UAF、泄漏与跨请求误用。
 
 ---
 
@@ -197,4 +197,4 @@ auto one = db.query_one<std::int64_t>("SELECT COUNT(*) FROM users");
 
 - 参数绑定统一使用 `?` 占位符即可：`execute` / `query` / `query_one` / `query_each` 会在目标方言为 PostgreSQL 或 DuckDB 时自动将非引号、非注释中的 `?` 重写为 `$1, $2, ...`（保留 PostgreSQL `jsonb` 操作符 `?|` / `?&` 与 `??` 字面量转义，并正确跳过嵌套 `/* /* ... */ */` 块注释）。
 - 也支持在 `std::tuple<EntityA, EntityB>` 中直接嵌套多个实体结构体解码 `JOIN` 原生 SQL。
-- 返回的 `ormcxx::error` 包含 `sqlstate` 字段（MySQL / PostgreSQL）以及语义化判定 helper：`err.is_unique_violation()`、`err.is_serialization_or_deadlock()`、`err.is_connection_error()`。
+- 返回的 `ormcxx::error` 包含 `dialect`、`sqlstate` 字段（MySQL / PostgreSQL）以及按方言隔离的语义化判定 helper：`err.is_unique_violation()`、`err.is_serialization_or_deadlock()`、`err.is_connection_error()`。

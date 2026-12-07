@@ -111,7 +111,7 @@ class SecretToken {
 | `std::array<char, N>` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` |
 | `ormcxx::blob` / `std::vector<char>` | `BLOB` | `BLOB` | `BLOB` | `BYTEA` |
 | `std::chrono::year_month_day` / `sys_days` | `TEXT` | `DATE` | `DATE` | `DATE` |
-| `std::chrono::sys_seconds` / `sys_time<ms/us>` | `TEXT` | `TIMESTAMP` | `DATETIME` | `TIMESTAMP` |
+| `std::chrono::sys_seconds` / `sys_time<ms/us>` | `TEXT` | `TIMESTAMP` | `DATETIME` / `DATETIME(3)` / `DATETIME(6)` | `TIMESTAMP` |
 | `ormcxx::date` / `ormcxx::time` | `TEXT` | `DATE` / `TIME` | `DATE` / `TIME` | `DATE` / `TIME` |
 | `ormcxx::datetime` / `ormcxx::timestamp` | `TEXT` | `TIMESTAMP` | `DATETIME` / `TIMESTAMP` | `TIMESTAMP` |
 | `ormcxx::decimal<P, S>` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `NUMERIC(P,S)` |
@@ -124,12 +124,13 @@ class SecretToken {
 
 - **`<chrono>` 原生格式化与解析**：
   - `year_month_day` / `sys_days` 格式化为 `"YYYY-MM-DD"`。
-  - `sys_seconds` 格式化为 `"YYYY-MM-DD HH:MM:SS"`；`sys_time<milliseconds>` 与 `sys_time<microseconds>` 包含 `.mmm` / `.uuuuuu` 小数部分。
+  - `sys_seconds` 格式化为 `"YYYY-MM-DD HH:MM:SS"`；`sys_time<milliseconds>` 与 `sys_time<microseconds>` 包含 `.mmm` / `.uuuuuu` 小数部分（MySQL 建表分别自动映射为 `DATETIME(3)` 与 `DATETIME(6)`，避免写入时小数截断）。
   - 解码支持 `YYYY-MM-DD HH:MM:SS[.fff]`、`YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH[:MM]]` 等常见 ISO 格式，全部基于 `<charconv>` 无异常解析；格式非法时返回 `errc::type_conversion_failed`。
 - **`std::optional<T>` 与空字符串**：
   - 非 `optional` 字段读到 SQL `NULL` 时直接返回 `errc::type_conversion_failed`，杜绝静默归零或崩溃。
   - 空字符串 `std::string{""}` 会作为空文本绑定，绝不会被错误当成 SQL `NULL`。
 - **SQLite 的 `uint64_t` 范围约束**：
   - SQLite 内部仅支持有符号 64 位整数（`sqlite3_int64`）。若绑定超过 `INT64_MAX` 的 `uint64_t`，`ormcxx` 会明确返回 `errc::bind_failed` 错误而非静默溢出。DuckDB 与 MySQL 支持完整的无符号 64 位范围。
-- **文本值包装类型**：
-  - `ormcxx::decimal<P, S>`、`ormcxx::date`、`ormcxx::time`、`ormcxx::datetime`、`ormcxx::timestamp` 均为紧凑的文本包装结构体（可通过 `.value` 访问 `std::string` 或 `.view()` 获取 `std::string_view`），其中 `decimal<P, S>` 会在编译期通过 `static_assert` 校验 `Precision > 0` 与 `0 <= Scale <= Precision`。
+- **文本值包装类型与数值校验**：
+  - `ormcxx::date`、`ormcxx::time`、`ormcxx::datetime`、`ormcxx::timestamp` 为文本包装结构体（可通过 `.value` 访问 `std::string` 或 `.view()` 获取 `std::string_view`）。
+  - `ormcxx::decimal<P, S>` 在编译期通过 `static_assert` 校验 `Precision > 0` 与 `0 <= Scale <= Precision`，并实现了精确十进制数值语义比较（`==` / `<=>`，正确处理符号、前导/尾部零，例如 `"-0.00" == "0.00"`、`"-10.00" > "-20.00"`、`".5" < "0.51"`）以及 `.is_valid()` 格式校验。

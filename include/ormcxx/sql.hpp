@@ -456,10 +456,28 @@ template <typename T>
 struct is_column : std::false_type {};
 
 template <typename T>
+struct is_nullable_col : std::false_type {};
+
+template <typename T>
 struct is_agg_col : std::false_type {};
 
 template <typename T>
 struct is_typed_expr : std::false_type {};
+
+template <auto MemberPtr, typename OwnerT>
+concept member_ptr_of =
+    std::is_member_object_pointer_v<std::remove_cvref_t<decltype(MemberPtr)>> &&
+    std::same_as<typename refl::member_ptr_traits<
+                     std::remove_cvref_t<decltype(MemberPtr)>>::owner_type,
+                 OwnerT>;
+
+template <auto MemberPtr, typename Tables>
+concept member_ptr_in_tables =
+    std::is_member_object_pointer_v<std::remove_cvref_t<decltype(MemberPtr)>> &&
+    table_list_contains_v<
+        typename refl::member_ptr_traits<
+            std::remove_cvref_t<decltype(MemberPtr)>>::owner_type,
+        Tables>;
 
 [[nodiscard]] inline expr make_cmp_expr(std::string_view lhs_table,
                                         std::string_view lhs_col,
@@ -788,10 +806,28 @@ struct column {
   }
 };
 
+template <typename OwnerT, typename ValueT>
+struct nullable_col {
+  using owner_type = OwnerT;
+  using value_type = std::optional<unwrap_optional_t<ValueT>>;
+
+  std::string_view table{};
+  std::string_view name{};
+};
+
+template <typename OwnerT, typename ValueT>
+[[nodiscard]] constexpr nullable_col<OwnerT, ValueT> nullable(
+    column<OwnerT, ValueT> c) noexcept {
+  return {c.table, c.name};
+}
+
 namespace detail {
 
 template <typename OwnerT, typename ValueT>
 struct is_column<column<OwnerT, ValueT>> : std::true_type {};
+
+template <typename OwnerT, typename ValueT>
+struct is_nullable_col<nullable_col<OwnerT, ValueT>> : std::true_type {};
 
 template <auto MemberPtr>
   requires std::is_member_object_pointer_v<
@@ -947,11 +983,26 @@ operator>=(column<O1, M1> a, column<O2, M2> b) {
   return {detail::make_col_cmp_expr(a.table, a.name, " >= ", b.table, b.name)};
 }
 
+template <typename Tables>
+struct typed_agg_sort_term {
+  using tables_type = Tables;
+  expr expression{};
+  bool descending{false};
+};
+
 template <typename ValueT, typename Tables = table_list<>>
 struct agg_col {
   using value_type = ValueT;
   using tables_type = Tables;
   expr projection{};
+
+  [[nodiscard]] typed_agg_sort_term<Tables> asc() const {
+    return {projection, false};
+  }
+
+  [[nodiscard]] typed_agg_sort_term<Tables> desc() const {
+    return {projection, true};
+  }
 };
 
 namespace detail {
@@ -964,6 +1015,11 @@ struct proj_tables;
 
 template <typename OwnerT, typename ValueT>
 struct proj_tables<column<OwnerT, ValueT>> {
+  using type = table_list<OwnerT>;
+};
+
+template <typename OwnerT, typename ValueT>
+struct proj_tables<nullable_col<OwnerT, ValueT>> {
   using type = table_list<OwnerT>;
 };
 
@@ -987,27 +1043,50 @@ struct merge_proj_tables<First, Rest...> {
 template <typename... Projs>
 using merge_proj_tables_t = typename merge_proj_tables<Projs...>::type;
 
-template <typename T>
-struct item_owner;
-
-template <typename OwnerT, typename ValueT>
-struct item_owner<column<OwnerT, ValueT>> {
-  using type = OwnerT;
+struct order_by_clause {
+  std::string_view table{};
+  std::string_view name{};
+  expr custom_expr{};
+  bool descending{false};
 };
-
-template <typename OwnerT>
-struct item_owner<typed_sort_term<OwnerT>> {
-  using type = OwnerT;
-};
-
-template <typename T>
-using item_owner_t = typename item_owner<std::remove_cvref_t<T>>::type;
 
 template <typename T>
 struct is_typed_sort_term : std::false_type {};
 
 template <typename OwnerT>
 struct is_typed_sort_term<typed_sort_term<OwnerT>> : std::true_type {};
+
+template <typename T>
+struct is_typed_agg_sort_term : std::false_type {};
+
+template <typename Tables>
+struct is_typed_agg_sort_term<typed_agg_sort_term<Tables>> : std::true_type {};
+
+template <typename T>
+struct item_tables;
+
+template <typename OwnerT, typename ValueT>
+struct item_tables<column<OwnerT, ValueT>> {
+  using type = table_list<OwnerT>;
+};
+
+template <typename OwnerT>
+struct item_tables<typed_sort_term<OwnerT>> {
+  using type = table_list<OwnerT>;
+};
+
+template <typename ValueT, typename Tables>
+struct item_tables<agg_col<ValueT, Tables>> {
+  using type = Tables;
+};
+
+template <typename Tables>
+struct item_tables<typed_agg_sort_term<Tables>> {
+  using type = Tables;
+};
+
+template <typename T>
+using item_tables_t = typename item_tables<std::remove_cvref_t<T>>::type;
 
 [[nodiscard]] inline expr make_agg_cmp_expr(const expr& proj,
                                             std::string_view op,
@@ -1162,22 +1241,32 @@ max(column<Owner, ValueT> c) {
 template <typename T>
 concept select_projection =
     detail::is_column<std::remove_cvref_t<T>>::value ||
+    detail::is_nullable_col<std::remove_cvref_t<T>>::value ||
     detail::is_agg_col<std::remove_cvref_t<T>>::value;
 
 template <typename T>
 concept order_by_item =
     detail::is_column<std::remove_cvref_t<T>>::value ||
-    detail::is_typed_sort_term<std::remove_cvref_t<T>>::value;
+    detail::is_typed_sort_term<std::remove_cvref_t<T>>::value ||
+    detail::is_agg_col<std::remove_cvref_t<T>>::value ||
+    detail::is_typed_agg_sort_term<std::remove_cvref_t<T>>::value;
 
 namespace detail {
 
 template <typename Item>
-[[nodiscard]] constexpr sort_term to_sort_term(const Item& item) noexcept {
-  if constexpr (is_typed_sort_term<std::remove_cvref_t<Item>>::value) {
-    return item.term;
+[[nodiscard]] inline order_by_clause to_order_by_clause(const Item& item) {
+  using Raw = std::remove_cvref_t<Item>;
+  if constexpr (is_typed_sort_term<Raw>::value) {
+    return {item.term.table, item.term.name, {}, item.term.descending};
+  }
+  else if constexpr (is_typed_agg_sort_term<Raw>::value) {
+    return {{}, {}, item.expression, item.descending};
+  }
+  else if constexpr (is_agg_col<Raw>::value) {
+    return {{}, {}, item.projection, false};
   }
   else {
-    return {item.table, item.name, false};
+    return {item.table, item.name, {}, false};
   }
 }
 
@@ -1709,28 +1798,14 @@ class select_query {
 
   template <auto... Members>
     requires(sizeof...(Members) > 0 &&
-             (std::is_member_object_pointer_v<
-                  std::remove_cvref_t<decltype(Members)>> &&
-              ...) &&
-             (detail::table_list_contains_v<
-                  typename refl::member_ptr_traits<
-                      std::remove_cvref_t<decltype(Members)>>::owner_type,
-                  Tables> &&
-              ...))
+             (detail::member_ptr_in_tables<Members, Tables> && ...))
   select_query& group_by() & {
     return group_by(col<Members>...);
   }
 
   template <auto... Members>
     requires(sizeof...(Members) > 0 &&
-             (std::is_member_object_pointer_v<
-                  std::remove_cvref_t<decltype(Members)>> &&
-              ...) &&
-             (detail::table_list_contains_v<
-                  typename refl::member_ptr_traits<
-                      std::remove_cvref_t<decltype(Members)>>::owner_type,
-                  Tables> &&
-              ...))
+             (detail::member_ptr_in_tables<Members, Tables> && ...))
   select_query group_by() && {
     group_by(col<Members>...);
     return std::move(*this);
@@ -1790,18 +1865,18 @@ class select_query {
 
   template <order_by_item... Items>
     requires(sizeof...(Items) > 0 &&
-             (detail::table_list_contains_v<
-                  detail::item_owner_t<Items>, Tables> &&
+             (detail::table_list_is_subset_v<detail::item_tables_t<Items>,
+                                             Tables> &&
               ...))
   select_query& order_by(Items... items) & {
-    (order_by_.push_back(detail::to_sort_term(items)), ...);
+    (order_by_.push_back(detail::to_order_by_clause(items)), ...);
     return *this;
   }
 
   template <order_by_item... Items>
     requires(sizeof...(Items) > 0 &&
-             (detail::table_list_contains_v<
-                  detail::item_owner_t<Items>, Tables> &&
+             (detail::table_list_is_subset_v<detail::item_tables_t<Items>,
+                                             Tables> &&
               ...))
   select_query order_by(Items... items) && {
     order_by(items...);
@@ -1809,14 +1884,9 @@ class select_query {
   }
 
   template <auto MemberPtr, typename Dir = asc_t>
-    requires std::is_member_object_pointer_v<
-                 std::remove_cvref_t<decltype(MemberPtr)>> &&
+    requires detail::member_ptr_in_tables<MemberPtr, Tables> &&
              (std::same_as<std::remove_cvref_t<Dir>, asc_t> ||
-              std::same_as<std::remove_cvref_t<Dir>, desc_t>) &&
-             detail::table_list_contains_v<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(MemberPtr)>>::owner_type,
-                 Tables>
+              std::same_as<std::remove_cvref_t<Dir>, desc_t>)
   select_query& order_by(Dir = {}) & {
     constexpr auto c = col<MemberPtr>;
     if constexpr (std::same_as<std::remove_cvref_t<Dir>, desc_t>) {
@@ -1828,63 +1898,38 @@ class select_query {
   }
 
   template <auto MemberPtr, typename Dir = asc_t>
-    requires std::is_member_object_pointer_v<
-                 std::remove_cvref_t<decltype(MemberPtr)>> &&
+    requires detail::member_ptr_in_tables<MemberPtr, Tables> &&
              (std::same_as<std::remove_cvref_t<Dir>, asc_t> ||
-              std::same_as<std::remove_cvref_t<Dir>, desc_t>) &&
-             detail::table_list_contains_v<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(MemberPtr)>>::owner_type,
-                 Tables>
+              std::same_as<std::remove_cvref_t<Dir>, desc_t>)
   select_query order_by(Dir dir = {}) && {
     order_by<MemberPtr>(dir);
     return std::move(*this);
   }
 
   template <auto M1, auto M2, auto... Rest>
-    requires(std::is_member_object_pointer_v<std::remove_cvref_t<decltype(M1)>> &&
-             std::is_member_object_pointer_v<std::remove_cvref_t<decltype(M2)>> &&
-             (std::is_member_object_pointer_v<
-                  std::remove_cvref_t<decltype(Rest)>> &&
-              ...) &&
-             detail::table_list_contains_v<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(M1)>>::owner_type,
-                 Tables> &&
-             detail::table_list_contains_v<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(M2)>>::owner_type,
-                 Tables> &&
-             (detail::table_list_contains_v<
-                  typename refl::member_ptr_traits<
-                      std::remove_cvref_t<decltype(Rest)>>::owner_type,
-                  Tables> &&
-              ...))
+    requires(detail::member_ptr_in_tables<M1, Tables> &&
+             detail::member_ptr_in_tables<M2, Tables> &&
+             (detail::member_ptr_in_tables<Rest, Tables> && ...))
   select_query& order_by() & {
     return order_by(col<M1>.asc(), col<M2>.asc(), col<Rest>.asc()...);
   }
 
   template <auto M1, auto M2, auto... Rest>
-    requires(std::is_member_object_pointer_v<std::remove_cvref_t<decltype(M1)>> &&
-             std::is_member_object_pointer_v<std::remove_cvref_t<decltype(M2)>> &&
-             (std::is_member_object_pointer_v<
-                  std::remove_cvref_t<decltype(Rest)>> &&
-              ...) &&
-             detail::table_list_contains_v<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(M1)>>::owner_type,
-                 Tables> &&
-             detail::table_list_contains_v<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(M2)>>::owner_type,
-                 Tables> &&
-             (detail::table_list_contains_v<
-                  typename refl::member_ptr_traits<
-                      std::remove_cvref_t<decltype(Rest)>>::owner_type,
-                  Tables> &&
-              ...))
+    requires(detail::member_ptr_in_tables<M1, Tables> &&
+             detail::member_ptr_in_tables<M2, Tables> &&
+             (detail::member_ptr_in_tables<Rest, Tables> && ...))
   select_query order_by() && {
     order_by(col<M1>.asc(), col<M2>.asc(), col<Rest>.asc()...);
+    return std::move(*this);
+  }
+
+  select_query& distinct() & {
+    distinct_ = true;
+    return *this;
+  }
+
+  select_query distinct() && {
+    distinct_ = true;
     return std::move(*this);
   }
 
@@ -1934,27 +1979,8 @@ class select_query {
     prepared_template out;
     std::size_t param_index = 0;
 
-    out.sql.append("SELECT ");
-    if (projections_.empty()) {
-      using meta_t = entity_meta<T>;
-      const auto table = meta_t::table_name();
-      for (std::size_t i = 0; i < meta_t::column_count; ++i) {
-        if (i > 0) {
-          out.sql.append(", ");
-        }
-        out.sql.append(
-            quote_qualified_ident(d, table, meta_t::column_names[i]));
-      }
-    }
-    else {
-      for (std::size_t i = 0; i < projections_.size(); ++i) {
-        if (i > 0) {
-          out.sql.append(", ");
-        }
-        projections_[i].render_template(out.sql, out.slots, d, param_index);
-      }
-    }
-
+    out.sql.append(distinct_ ? "SELECT DISTINCT " : "SELECT ");
+    append_select_list(out.sql, out.slots, d, param_index, false);
     append_from_and_clauses_template(out.sql, out.slots, d, param_index, true);
     return out;
   }
@@ -2114,11 +2140,12 @@ class select_query {
   [[nodiscard]] auto rebuild(std::vector<expr> projections,
                              std::vector<join_clause> joins, expr where,
                              std::vector<detail::col_ref> group_by, expr having,
-                             std::vector<sort_term> order_by,
+                             std::vector<detail::order_by_clause> order_by,
                              std::optional<std::uint64_t> limit,
                              std::optional<std::uint64_t> offset) const {
     select_query<T, NextTables, ProjTables, DB, RowT, NextJP, NextWP, NextHP> q(
         db_);
+    q.distinct_ = distinct_;
     q.projections_ = std::move(projections);
     q.joins_ = std::move(joins);
     q.where_ = std::move(where);
@@ -2128,6 +2155,38 @@ class select_query {
     q.limit_ = limit;
     q.offset_ = offset;
     return q;
+  }
+
+  void append_select_list(std::string& sql,
+                          std::vector<std::optional<sql_value>>& slots,
+                          dialect_kind d, std::size_t& param_index,
+                          bool alias_for_subquery) const {
+    if (projections_.empty()) {
+      using meta_t = entity_meta<T>;
+      const auto table = meta_t::table_name();
+      for (std::size_t i = 0; i < meta_t::column_count; ++i) {
+        if (i > 0) {
+          sql.append(", ");
+        }
+        sql.append(quote_qualified_ident(d, table, meta_t::column_names[i]));
+        if (alias_for_subquery) {
+          sql.append(" AS ").append(
+              quote_ident(d, "_c" + std::to_string(i)));
+        }
+      }
+    }
+    else {
+      for (std::size_t i = 0; i < projections_.size(); ++i) {
+        if (i > 0) {
+          sql.append(", ");
+        }
+        projections_[i].render_template(sql, slots, d, param_index);
+        if (alias_for_subquery) {
+          sql.append(" AS ").append(
+              quote_ident(d, "_c" + std::to_string(i)));
+        }
+      }
+    }
   }
 
   [[nodiscard]] expected<built_sql, error> build_select_impl(
@@ -2148,13 +2207,20 @@ class select_query {
     prepared_template tmpl;
     std::size_t param_index = 0;
 
-    if (group_by_.empty() && having_.empty()) {
+    if (!distinct_ && group_by_.empty() && having_.empty()) {
       tmpl.sql.append("SELECT COUNT(*)");
       append_from_and_clauses_template(tmpl.sql, tmpl.slots, d, param_index,
                                        false);
     }
-    else {
+    else if (!distinct_) {
       tmpl.sql.append("SELECT COUNT(*) FROM (SELECT 1");
+      append_from_and_clauses_template(tmpl.sql, tmpl.slots, d, param_index,
+                                       false);
+      tmpl.sql.append(") AS ").append(quote_ident(d, "_ormcxx_cnt"));
+    }
+    else {
+      tmpl.sql.append("SELECT COUNT(*) FROM (SELECT DISTINCT ");
+      append_select_list(tmpl.sql, tmpl.slots, d, param_index, true);
       append_from_and_clauses_template(tmpl.sql, tmpl.slots, d, param_index,
                                        false);
       tmpl.sql.append(") AS ").append(quote_ident(d, "_ormcxx_cnt"));
@@ -2203,19 +2269,27 @@ class select_query {
     }
 
     if (include_order_limit) {
-      append_order_and_limit(sql, d);
+      append_order_and_limit(sql, slots, d, param_index);
     }
   }
 
-  void append_order_and_limit(std::string& sql, dialect_kind d) const {
+  void append_order_and_limit(std::string& sql,
+                              std::vector<std::optional<sql_value>>& slots,
+                              dialect_kind d,
+                              std::size_t& param_index) const {
     if (!order_by_.empty()) {
       sql.append(" ORDER BY ");
       for (std::size_t i = 0; i < order_by_.size(); ++i) {
         if (i > 0) {
           sql.append(", ");
         }
-        sql.append(
-            quote_qualified_ident(d, order_by_[i].table, order_by_[i].name));
+        if (!order_by_[i].custom_expr.empty()) {
+          order_by_[i].custom_expr.render_template(sql, slots, d, param_index);
+        }
+        else {
+          sql.append(quote_qualified_ident(d, order_by_[i].table,
+                                           order_by_[i].name));
+        }
         sql.append(order_by_[i].descending ? " DESC" : " ASC");
       }
     }
@@ -2240,12 +2314,13 @@ class select_query {
   }
 
   DB db_{};
+  bool distinct_{false};
   std::vector<expr> projections_{};
   std::vector<join_clause> joins_{};
   expr where_{};
   std::vector<detail::col_ref> group_by_{};
   expr having_{};
-  std::vector<sort_term> order_by_{};
+  std::vector<detail::order_by_clause> order_by_{};
   std::optional<std::uint64_t> limit_{};
   std::optional<std::uint64_t> offset_{};
 };
@@ -2429,23 +2504,13 @@ class update_query {
   }
 
   template <auto MemberPtr, typename ValT>
-    requires std::is_member_object_pointer_v<
-                 std::remove_cvref_t<decltype(MemberPtr)>> &&
-             std::same_as<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(MemberPtr)>>::owner_type,
-                 T>
+    requires detail::member_ptr_of<MemberPtr, T>
   decltype(auto) set(const ValT& val) & {
     return set(col<MemberPtr>, val);
   }
 
   template <auto MemberPtr, typename ValT>
-    requires std::is_member_object_pointer_v<
-                 std::remove_cvref_t<decltype(MemberPtr)>> &&
-             std::same_as<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(MemberPtr)>>::owner_type,
-                 T>
+    requires detail::member_ptr_of<MemberPtr, T>
   decltype(auto) set(const ValT& val) && {
     return std::move(*this).set(col<MemberPtr>, val);
   }
@@ -2468,23 +2533,13 @@ class update_query {
   }
 
   template <auto MemberPtr>
-    requires std::is_member_object_pointer_v<
-                 std::remove_cvref_t<decltype(MemberPtr)>> &&
-             std::same_as<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(MemberPtr)>>::owner_type,
-                 T>
+    requires detail::member_ptr_of<MemberPtr, T>
   update_query& set_null() & {
     return set_null(col<MemberPtr>);
   }
 
   template <auto MemberPtr>
-    requires std::is_member_object_pointer_v<
-                 std::remove_cvref_t<decltype(MemberPtr)>> &&
-             std::same_as<
-                 typename refl::member_ptr_traits<
-                     std::remove_cvref_t<decltype(MemberPtr)>>::owner_type,
-                 T>
+    requires detail::member_ptr_of<MemberPtr, T>
   update_query set_null() && {
     set_null(col<MemberPtr>);
     return std::move(*this);

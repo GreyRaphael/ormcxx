@@ -75,6 +75,8 @@ ormcxx::connection_pool<ormcxx::sqlite> pool(
         .acquire_timeout = std::chrono::milliseconds(3000),
         .max_idle_time = std::chrono::seconds(1800),
         .validate_on_acquire = true,
+        .max_lifetime = std::chrono::seconds(3600),  // 0 表示不限制最大存活时长
+        .observer = {},                              // 池级统一 query_observer
     },
     ormcxx::sqlite::options{
         .path = "app.db",
@@ -90,9 +92,9 @@ if (auto conn = pool.acquire()) {
 ```
 
 - 当连接池耗尽且超过 `acquire_timeout` 时，`acquire()` 返回 `errc::pool_exhausted`。
-- 内部采用预分配 **LIFO** 策略复用热连接，使冷连接能够按 `max_idle_time` 自然过期淘汰；所有连接创建、心跳探活与销毁均在互斥锁外执行，避免阻塞其他线程。
-- 归还 `pooled_connection` 时会自动检测并回滚未提交事务；若存在外部泄漏的活跃 `tx` 句柄或回滚失败，会直接丢弃该脏连接并计入 `pool.stats().dirty_discards`，杜绝污染后续请求。
-- 可通过 `pool.stats()` 获取 `total_connections`、`idle_connections`、`leased_connections`、`acquire_timeouts`、`validation_failures`、`dirty_discards` 实时指标。
+- 内部采用预分配 **LIFO** 策略复用热连接，支持按 `max_idle_time` 回收空闲连接与按 `max_lifetime` 定期轮换到期连接；所有连接创建、心跳探活与销毁均在互斥锁外执行，避免阻塞其他线程。
+- 归还 `pooled_connection` 时会清除租约期间临时设置的 `query_observer`、轮转会话与预编译纪元（使旧租约遗留的 `prepared_query` / `prepared_command` 与 `select_query` 在复用连接上失效并返回 `errc::not_connected`），并自动检测回滚未提交事务；若存在外部泄漏的活跃 `tx` 句柄或回滚失败，会直接丢弃该脏连接并计入 `pool.stats().dirty_discards`，杜绝污染后续请求。再次借出时会自动重新挂载 `pool_options::observer`。
+- 可通过 `pool.stats()` 获取 `total_connections`、`idle_connections`、`leased_connections`、`acquire_timeouts`、`validation_failures`、`dirty_discards`、`lifetime_evictions` 实时指标。
 - 若业务持有的 `pooled_connection` 比 `connection_pool` 对象寿命更长，归还时会自动识别并安全释放连接本身，无悬空访问。
 - 多线程高频写 SQLite 文件库时，推荐在 `sqlite::options` 中设置 `.wal_mode = true`、`.synchronous = "NORMAL"` 与合适的 `.busy_timeout_ms`。
 
@@ -152,11 +154,13 @@ auto db = ormcxx::mysql::open(ormcxx::mysql::options{
     .ssl_cert = "",
     .ssl_key = "",
     .streaming_fetch = false,
+    .ssl_mode = "",           // DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY
+    .found_rows = false,      // 开启后设置 CLIENT_FOUND_ROWS 返回匹配行数而非变更行数
 });
 ```
 
 - 变长列（`TEXT` / `BLOB`）在缓冲区不足时会自动按 `max_result_buffer_size` 上限精确二次拉取，超过上限时安全返回 `errc::buffer_limit_exceeded`。
-- 内置线程安全库初始化、读写超时、TLS 证书配置与多结果集排空防护，可选开启 `.streaming_fetch = true` 实现预处理行流式读取。
+- 内置线程安全库初始化、读写超时、TLS 模式校验与证书配置、多结果集排空防护，可选开启 `.streaming_fetch = true` 实现预处理行流式读取。
 
 ### PostgreSQL（`ormcxx/postgresql.hpp`）
 
@@ -178,14 +182,15 @@ auto db = ormcxx::postgresql::open(ormcxx::postgresql::options{
 });
 ```
 
-- 客户端编码固定协商为 `UTF8`，支持 TLS 证书、`application_name`、`statement_timeout_ms` 与 TCP Keepalive，错误对象自动填充 `PG_DIAG_SQLSTATE`。
-- 查询默认通过 `PQsetSingleRowMode` 逐行流式读取；`prepare()` 在服务端注册命名预处理语句并在析构且连接空闲存活时自动执行 `DEALLOCATE`。
+- 客户端编码固定协商为 `UTF8`，支持 TLS 证书、`application_name`、`statement_timeout_ms` 与 TCP Keepalive，错误对象自动填充 `dialect` 与 `PG_DIAG_SQLSTATE`。
+- 查询默认通过 `PQsetSingleRowMode` 逐行流式读取（提前中止时安全排空而不发出打断当前事务的 `PQcancel`）；`prepare()` 在服务端注册命名预处理语句并在析构清理，若预处理语句析构发生在活跃事务内部，会自动将 `DEALLOCATE` 延后至 `commit()` / `rollback()` 或后续连接清理阶段安全刷新。
+- 所有 `dialect_kind::postgresql` 等方言错误均通过 `error::dialect` 实现原生错误码语义隔离。
 
 ---
 
 ## 4. SQL 可观测性 Hook
 
-可在连接会话上挂载 `ormcxx::query_observer` 记录 SQL、绑定参数个数、耗时与结果状态码（覆盖该会话及派生的 `tx<Backend>`；未设置时零计时开销）：
+可在连接会话上挂载 `ormcxx::query_observer` 记录 SQL、绑定参数个数、耗时与结果状态码（覆盖 `db`、派生的 `tx<Backend>` 以及 `prepared_query` / `prepared_command`；未设置时零计时开销；接入连接池时亦可通过 `pool_options::observer` 自动下发至所有池化连接）：
 
 ```cpp
 db.set_query_observer([](const ormcxx::query_event& ev) {

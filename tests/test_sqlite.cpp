@@ -575,6 +575,54 @@ TEST_CASE("sqlite fluent DSL, joins, aggregates, and raw SQL") {
   CHECK(std::get<1>(totals->front()) == 2);
   CHECK(std::get<2>(totals->front()) == std::optional<std::int64_t>{350});
 
+  // Aggregate ORDER BY (descending sum)
+  auto ordered_aggs =
+      db.select(col<&User::name>, ormcxx::sum(col<&Order::amount>),
+                ormcxx::count())
+          .from<User>()
+          .inner_join<Order>(col<&User::id> == col<&Order::user_id>)
+          .group_by<&User::name>()
+          .order_by(ormcxx::sum(col<&Order::amount>).desc())
+          .all();
+  REQUIRE(ordered_aggs.has_value());
+  REQUIRE(ordered_aggs->size() == 2);
+  CHECK(std::get<0>((*ordered_aggs)[0]) == "alice");
+  CHECK(std::get<1>((*ordered_aggs)[0]) == std::optional<std::int64_t>{350});
+  CHECK(std::get<0>((*ordered_aggs)[1]) == "bob");
+  CHECK(std::get<1>((*ordered_aggs)[1]) == std::optional<std::int64_t>{50});
+
+  // LEFT JOIN + ormcxx::nullable(col<...>) handles unmatched NULL rows
+  auto left_rows =
+      db.select(col<&User::name>, ormcxx::nullable(col<&Order::amount>))
+          .from<User>()
+          .left_join<Order>(col<&User::id> == col<&Order::user_id>)
+          .order_by<&User::id>()
+          .all();
+  REQUIRE(left_rows.has_value());
+  REQUIRE(left_rows->size() == 4);
+  CHECK(std::get<0>((*left_rows)[0]) == "alice");
+  CHECK(std::get<1>((*left_rows)[0]).has_value());
+  CHECK(std::get<0>((*left_rows)[3]) == "charlie");
+  CHECK(!std::get<1>((*left_rows)[3]).has_value());
+
+  // SELECT DISTINCT and .distinct().count()
+  auto dist_uids = db.select(col<&Order::user_id>)
+                       .from<Order>()
+                       .distinct()
+                       .order_by<&Order::user_id>()
+                       .all();
+  REQUIRE(dist_uids.has_value());
+  REQUIRE(dist_uids->size() == 2);
+  CHECK(std::get<0>((*dist_uids)[0]) == 1);
+  CHECK(std::get<0>((*dist_uids)[1]) == 2);
+
+  auto dist_cnt = db.select(col<&Order::user_id>)
+                      .from<Order>()
+                      .distinct()
+                      .count();
+  REQUIRE(dist_cnt.has_value());
+  CHECK(*dist_cnt == 2);
+
   // Nested entity structs inside tuple for JOIN query
   auto joined_entities =
       db.query<std::tuple<User, Order>>(

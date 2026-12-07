@@ -11,13 +11,13 @@
   - **独立后端工厂**：无“僵尸默认连接”状态，通过 `sqlite::open({...})`、`duckdb::open({...})` / `duckdb::open_shared(db)`、`mysql::open({...})`、`postgresql::open({...})` 直接获取所有权句柄 `result<db<Backend>>`。
   - **统一执行器抽象 & 显式事务句柄**：`db<Backend>` 与 `tx<Backend>` 共享同一 `ormcxx::executor` 接口；事务闭包 `db.transaction([&](auto& tx) { ... })` 传入显式 `tx&`，失败自动回滚。
   - **主键三件套与流式迭代**：`find<T>(pk...)`、`erase<T>(pk...)`、`patch<T>(pk, set<&T::field>(val)...)` 以及零整表分配的 `.each(cb, args...)` / `query_each(...)`。
-  - **列变量模板与强类型预编译**：`col<&T::field>`、`set<&T::field>(val)`、`order_by<&T::field>(asc/desc)`、`group_by<&T::field>()` 与 `arg<T>` 占位符；支持编译期跨表校验与参数类型校验，以及可复用的 `db.prepare(...)`（返回强类型 `prepared_query` / `prepared_command`）。
+  - **列变量模板与强类型预编译**：`col<&T::field>`、`nullable(col<&T::field>)`、`set<&T::field>(val)`、`distinct()`、`order_by<&T::field>(asc/desc)`、聚合排序（`.order_by(sum(...).desc())`）、`group_by<&T::field>()` 与 `arg<T>` 占位符；支持编译期跨表校验与参数类型校验，以及可复用的 `db.prepare(...)`（返回强类型 `prepared_query` / `prepared_command`）。
 - **无异常核心 & `result<T>` + 原生 `<chrono>`**：
   - 全部操作返回 `ormcxx::result<T>`（即 `ormcxx::expected<T, ormcxx::error>`，兼容 `-fno-exceptions`），并适配 `refl::expected_void_like` 短路协议。
   - 原生映射 C++20 `<chrono>` 类型：`year_month_day`、`sys_days`、`sys_seconds`、`sys_time<milliseconds>` 与 `sys_time<microseconds>`。
 - **安全与跨平台**：
-  - 无 `static` 连接级错误状态竞争，杜绝空指针解引用、`tx` 悬空访问、越界拷贝与非安全数值解析（全量使用 `<charconv>`），通过 ASan + UBSan 严格验证；支持 `error::sqlstate` 与 `is_unique_violation()` / `is_serialization_or_deadlock()` / `is_connection_error()` 语义判定。
-  - 内置实例级 RAII 线程安全连接池 `ormcxx::connection_pool<Backend>`（LIFO 淘汰、脏事务隔离回滚、锁外探活销毁、`pool_stats` 观测），并支持 `db.set_query_observer(...)` SQL 耗时观测 Hook。
+  - 无 `static` 连接级错误状态竞争，杜绝空指针解引用、`tx` 悬空访问、越界拷贝与非安全数值解析（全量使用 `<charconv>`）；支持 `error::dialect` + `error::sqlstate` 按方言隔离的 `is_unique_violation()` / `is_serialization_or_deadlock()` / `is_connection_error()` 语义判定。
+  - 内置实例级 RAII 线程安全连接池 `ormcxx::connection_pool<Backend>`（LIFO 淘汰、`max_lifetime` 定期换新、会话纪元隔离、`observer` 清理与注入、脏事务隔离回滚、锁外探活销毁、`pool_stats` 观测），并支持 `db.set_query_observer(...)` SQL 耗时观测 Hook（覆盖直接执行与 `prepare` 语句）。
 
 ## 编译器基线
 
@@ -120,7 +120,7 @@ int main() {
 |---|---|
 | SQLite3 | `sqlite::open()` / `sqlite::open("app.db")` / `sqlite::open({.path = "app.db", .wal_mode = true, .busy_timeout_ms = 5000})` |
 | DuckDB | `duckdb::open()` / `duckdb::open("analytics.duckdb")` / `duckdb::open({.path = ..., .read_only = true, .threads = 4, .memory_limit = "2GB"})` / `duckdb::open_shared(db)` |
-| MySQL / MariaDB | `mysql::open({.host = "127.0.0.1", .user = "root", .password = "...", .database = "app", .port = 3306, .charset = "utf8mb4"})` |
+| MySQL / MariaDB | `mysql::open({.host = "127.0.0.1", .user = "root", .password = "...", .database = "app", .port = 3306, .charset = "utf8mb4", .ssl_mode = "REQUIRED"})` |
 | PostgreSQL | `postgresql::open({.host = "127.0.0.1", .user = "postgres", .password = "...", .database = "app", .port = 5432, .sslmode = "prefer"})` |
 
 连接池直接使用对应后端的 `options`：
@@ -159,7 +159,7 @@ ormcxx::connection_pool<ormcxx::sqlite> pool(
 | `std::array<char, N>` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` | `VARCHAR(N)` |
 | `ormcxx::blob` (`std::vector<std::byte>`) / `std::vector<char>` | `BLOB` | `BLOB` | `BLOB` | `BYTEA` |
 | `std::chrono::year_month_day` / `sys_days` | `TEXT` | `DATE` | `DATE` | `DATE` |
-| `std::chrono::sys_seconds` / `sys_time<ms/us>` | `TEXT` | `TIMESTAMP` | `DATETIME` | `TIMESTAMP` |
+| `std::chrono::sys_seconds` / `sys_time<ms/us>` | `TEXT` | `TIMESTAMP` | `DATETIME` / `DATETIME(3)` / `DATETIME(6)` | `TIMESTAMP` |
 | `ormcxx::date` / `time` | `TEXT` | `DATE` / `TIME` | `DATE` / `TIME` | `DATE` / `TIME` |
 | `ormcxx::datetime` / `timestamp` | `TEXT` | `TIMESTAMP` | `DATETIME` / `TIMESTAMP` | `TIMESTAMP` |
 | `ormcxx::decimal<P, S>` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `DECIMAL(P,S)` | `NUMERIC(P,S)` |
