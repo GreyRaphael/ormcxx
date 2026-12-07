@@ -440,6 +440,37 @@ TEST_CASE("expected and error behavior") {
   self_v = self_v_cref;
   CHECK(!self_v.has_value());
   CHECK(self_v.error() == "keep_err");
+
+  // Constexpr trivial and non-trivial destruction support via constrained dtor
+  struct ConstexprTracked {
+    int v{0};
+    constexpr ConstexprTracked(int x = 0) noexcept : v(x) {}
+    constexpr ConstexprTracked(const ConstexprTracked&) noexcept = default;
+    constexpr ConstexprTracked(ConstexprTracked&&) noexcept = default;
+    constexpr ConstexprTracked& operator=(const ConstexprTracked&) noexcept =
+        default;
+    constexpr ConstexprTracked& operator=(ConstexprTracked&&) noexcept = default;
+    constexpr ~ConstexprTracked() {}
+  };
+  static_assert(!std::is_trivially_destructible_v<ConstexprTracked>);
+  static_assert(!std::is_trivially_destructible_v<
+                ormcxx::expected<ConstexprTracked, int>>);
+  static_assert(!std::is_trivially_destructible_v<
+                ormcxx::expected<void, ConstexprTracked>>);
+
+  constexpr auto constexpr_check = []() {
+    ormcxx::expected<int, int> a{10};
+    a = ormcxx::unexpected<int>{3};
+    ormcxx::expected<ConstexprTracked, int> b{std::in_place, 7};
+    auto c = std::move(b);
+    c = ormcxx::unexpected<int>{2};
+    c.emplace(9);
+    ormcxx::expected<void, ConstexprTracked> v{ormcxx::unexpect, 5};
+    v = {};
+    v = ormcxx::unexpected<ConstexprTracked>(ConstexprTracked{4});
+    return (a.has_value() ? 0 : a.error()) + c->v + v.error().v;
+  }();
+  static_assert(constexpr_check == 16);
 }
 
 TEST_CASE("sql_types and to_sql_value conversions") {

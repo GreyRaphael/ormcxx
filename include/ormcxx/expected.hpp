@@ -83,9 +83,7 @@ template <typename E>
 #endif
 }
 
-template <typename T, typename E,
-          bool = std::is_trivially_destructible_v<T>&&
-              std::is_trivially_destructible_v<E>>
+template <typename T, typename E>
 struct expected_storage {
   union {
     T val_;
@@ -133,58 +131,15 @@ struct expected_storage {
       std::is_nothrow_constructible_v<E, Args...>)
       : err_(std::forward<Args>(args)...), has_val_(false) {}
 
-  ~expected_storage() = default;
-};
+  constexpr ~expected_storage()
+    requires(std::is_trivially_destructible_v<T> &&
+             std::is_trivially_destructible_v<E>)
+  = default;
 
-template <typename T, typename E>
-struct expected_storage<T, E, false> {
-  union {
-    T val_;
-    E err_;
-  };
-  bool has_val_;
-
-  constexpr expected_storage() noexcept(
-      std::is_nothrow_default_constructible_v<T>)
-    requires std::default_initializable<T>
-      : val_(), has_val_(true) {}
-
-  struct copy_from_t {};
-  struct move_from_t {};
-
-  constexpr expected_storage(copy_from_t, const expected_storage& other)
-      : has_val_(other.has_val_) {
-    if (other.has_val_) {
-      std::construct_at(std::addressof(val_), other.val_);
-    }
-    else {
-      std::construct_at(std::addressof(err_), other.err_);
-    }
-  }
-
-  constexpr expected_storage(move_from_t, expected_storage&& other) noexcept(
-      std::is_nothrow_move_constructible_v<T>&&
-          std::is_nothrow_move_constructible_v<E>)
-      : has_val_(other.has_val_) {
-    if (other.has_val_) {
-      std::construct_at(std::addressof(val_), std::move(other.val_));
-    }
-    else {
-      std::construct_at(std::addressof(err_), std::move(other.err_));
-    }
-  }
-
-  template <typename... Args>
-  constexpr explicit expected_storage(std::in_place_t, Args&&... args) noexcept(
-      std::is_nothrow_constructible_v<T, Args...>)
-      : val_(std::forward<Args>(args)...), has_val_(true) {}
-
-  template <typename... Args>
-  constexpr explicit expected_storage(unexpect_t, Args&&... args) noexcept(
-      std::is_nothrow_constructible_v<E, Args...>)
-      : err_(std::forward<Args>(args)...), has_val_(false) {}
-
-  ~expected_storage() {
+  constexpr ~expected_storage()
+    requires(!(std::is_trivially_destructible_v<T> &&
+               std::is_trivially_destructible_v<E>))
+  {
     if (has_val_) {
       std::destroy_at(std::addressof(val_));
     }
@@ -1039,7 +994,7 @@ class expected : private detail::expected_ops_base<T, E> {
 
 namespace detail {
 
-template <typename E, bool = std::is_trivially_destructible_v<E>>
+template <typename E>
 struct expected_void_storage {
   union {
     char dummy_;
@@ -1054,25 +1009,13 @@ struct expected_void_storage {
       std::is_nothrow_constructible_v<E, Args...>)
       : err_(std::forward<Args>(args)...), has_val_(false) {}
 
-  ~expected_void_storage() = default;
-};
+  constexpr ~expected_void_storage()
+    requires std::is_trivially_destructible_v<E>
+  = default;
 
-template <typename E>
-struct expected_void_storage<E, false> {
-  union {
-    char dummy_;
-    E err_;
-  };
-  bool has_val_;
-
-  constexpr expected_void_storage() noexcept : dummy_{}, has_val_(true) {}
-
-  template <typename... Args>
-  constexpr explicit expected_void_storage(unexpect_t, Args&&... args) noexcept(
-      std::is_nothrow_constructible_v<E, Args...>)
-      : err_(std::forward<Args>(args)...), has_val_(false) {}
-
-  ~expected_void_storage() {
+  constexpr ~expected_void_storage()
+    requires(!std::is_trivially_destructible_v<E>)
+  {
     if (!has_val_) {
       std::destroy_at(std::addressof(err_));
     }
