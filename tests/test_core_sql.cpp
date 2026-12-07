@@ -285,6 +285,83 @@ TEST_CASE("expected and error behavior") {
   REQUIRE(!visit_res.has_value());
   CHECK(visited == 2);
   CHECK(visit_res.error().code == ormcxx::errc::bind_failed);
+
+  // SQLSTATE formatting and semantic predicates
+  auto pg_dup = ormcxx::make_error(ormcxx::errc::execute_failed, "dup", 0,
+                                   "INSERT ...", "23505");
+  CHECK(pg_dup.error().describe() ==
+        "[execute_failed] (sqlstate=23505): dup [sql: INSERT ...]");
+  CHECK(pg_dup.error().is_unique_violation());
+  CHECK(!pg_dup.error().is_serialization_or_deadlock());
+  CHECK(!pg_dup.error().is_connection_error());
+
+  auto mysql_dup = ormcxx::make_error(ormcxx::errc::execute_failed, "dup",
+                                      1062, {}, "23000");
+  CHECK(mysql_dup.error().describe() ==
+        "[execute_failed] (code=1062, sqlstate=23000): dup");
+  CHECK(mysql_dup.error().is_unique_violation());
+
+  CHECK(ormcxx::make_error(ormcxx::errc::execute_failed, "deadlock", 1213)
+            .error()
+            .is_serialization_or_deadlock());
+  CHECK(ormcxx::make_error(ormcxx::errc::execute_failed, "ser", 0, {}, "40001")
+            .error()
+            .is_serialization_or_deadlock());
+  CHECK(ormcxx::make_error(ormcxx::errc::execute_failed, "lost", 2006)
+            .error()
+            .is_connection_error());
+  CHECK(ormcxx::make_error(ormcxx::errc::execute_failed, "conn", 0, {}, "08006")
+            .error()
+            .is_connection_error());
+
+  // expected<T, E> & expected<void, E> swap, assignment, and const&& monadics
+  ormcxx::expected<std::string, ormcxx::error> sa{std::string("ok")};
+  ormcxx::expected<std::string, ormcxx::error> sb{
+      ormcxx::make_error(ormcxx::errc::bind_failed, "err")};
+  sa.swap(sb);
+  CHECK(!sa.has_value());
+  CHECK(sa.error().code == ormcxx::errc::bind_failed);
+  REQUIRE(sb.has_value());
+  CHECK(*sb == "ok");
+
+  ormcxx::expected<void, ormcxx::error> va{};
+  ormcxx::expected<void, ormcxx::error> vb{
+      ormcxx::make_error(ormcxx::errc::fetch_failed, "v_err")};
+  va.swap(vb);
+  CHECK(!va.has_value());
+  CHECK(vb.has_value());
+  vb = ormcxx::unexpected<ormcxx::error>(
+      ormcxx::error{ormcxx::errc::execute_failed, 0, "assigned"});
+  CHECK(!vb.has_value());
+  CHECK(vb.error().code == ormcxx::errc::execute_failed);
+
+  const ormcxx::expected<void, ormcxx::error> cv_ok{};
+  auto cv_tr = std::move(cv_ok).transform([]() { return 7; });
+  CHECK(cv_tr.has_value());
+  CHECK(*cv_tr == 7);
+
+  const ormcxx::expected<void, ormcxx::error> cv_err{
+      ormcxx::make_error(ormcxx::errc::execute_failed, "c_err")};
+  auto cv_te = std::move(cv_err).transform_error(
+      [](const ormcxx::error& e) { return e.message.size(); });
+  CHECK(!cv_te.has_value());
+  CHECK(cv_te.error() == 5);
+
+  struct ThrowingMove {
+    ThrowingMove() = default;
+    ThrowingMove(const ThrowingMove&) {}
+    ThrowingMove(ThrowingMove&&) noexcept(false) {}
+    ThrowingMove& operator=(const ThrowingMove&) { return *this; }
+    ThrowingMove& operator=(ThrowingMove&&) noexcept(false) { return *this; }
+  };
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  static_assert(
+      !std::is_copy_assignable_v<ormcxx::expected<ThrowingMove, ThrowingMove>>);
+  static_assert(
+      !std::is_move_assignable_v<ormcxx::expected<ThrowingMove, ThrowingMove>>);
+#endif
+  static_assert(
+      std::is_move_assignable_v<ormcxx::expected<ThrowingMove, ormcxx::error>>);
 }
 
 TEST_CASE("sql_types and to_sql_value conversions") {
@@ -836,6 +913,9 @@ TEST_CASE("optional macros: schema and expected error propagation") {
         hit_else = true;
       CHECK(hit_else);
 
+      ORMCXX_TRY_ASSIGN(auto a1, make_ok(1)); ORMCXX_TRY_ASSIGN(auto a2, make_ok(2));
+      CHECK(a1 == 2);
+      CHECK(a2 == 4);
       ORMCXX_TRY_ASSIGN(auto doubled, make_ok(21));
       int existing = 0;
       ORMCXX_TRY_ASSIGN(existing, make_ok(5));

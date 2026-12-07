@@ -4,6 +4,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -226,9 +227,12 @@ template <row_reader Reader, typename FieldT>
     if (!v) {
       return unexpected<error>(std::move(v).error());
     }
+    if (v->size() > out.size()) {
+      return make_error(errc::buffer_limit_exceeded,
+                        "column string exceeds std::array<char, N> capacity");
+    }
     out.fill('\0');
-    const std::size_t n = std::min(v->size(), out.size());
-    std::copy_n(v->data(), n, out.data());
+    std::copy_n(v->data(), v->size(), out.data());
     return {};
   }
   else if constexpr (std::same_as<U, blob>) {
@@ -518,6 +522,12 @@ template <db_backend Backend>
 class tx;
 
 namespace detail {
+
+template <db_backend Backend>
+struct db_state {
+  Backend backend{};
+  bool active_tx{false};
+};
 
 template <typename Derived, db_backend Backend>
 class executor_base;
@@ -1038,8 +1048,34 @@ class executor_base {
     return prepare_command_impl<Params>(q.build_template(dialect_v));
   }
 
-  // Internal entrypoints used by select_query / update_where_stage /
-  // remove_where_stage
+ protected:
+  executor_base() = default;
+  ~executor_base() = default;
+  executor_base(const executor_base&) = default;
+  executor_base& operator=(const executor_base&) = default;
+  executor_base(executor_base&&) noexcept = default;
+  executor_base& operator=(executor_base&&) noexcept = default;
+
+ private:
+  template <entity_type AnyT, typename AnyTables, typename AnyProjTables,
+            typename AnyDB, typename AnyRow, typename AnyJP, typename AnyWP,
+            typename AnyHP>
+  friend class ::ormcxx::select_query;
+
+  template <entity_type AnyT, typename AnyDB, typename AnyParams>
+  friend class ::ormcxx::update_where_stage;
+
+  template <entity_type AnyT, typename AnyDB, typename AnyParams>
+  friend class ::ormcxx::remove_where_stage;
+
+  struct backend_access {
+    std::shared_ptr<db_state<Backend>> state;
+    [[nodiscard]] Backend* operator->() const noexcept {
+      return &state->backend;
+    }
+    [[nodiscard]] Backend* get() const noexcept { return &state->backend; }
+  };
+
   [[nodiscard]] result<std::uint64_t> execute_built(
       std::string_view sql, std::span<const sql_value> params) {
     auto b = active_backend();
@@ -1092,27 +1128,18 @@ class executor_base {
         });
   }
 
- protected:
-  executor_base() = default;
-  ~executor_base() = default;
-  executor_base(const executor_base&) = default;
-  executor_base& operator=(const executor_base&) = default;
-  executor_base(executor_base&&) noexcept = default;
-  executor_base& operator=(executor_base&&) noexcept = default;
-
- private:
   [[nodiscard]] Derived& self() noexcept { return static_cast<Derived&>(*this); }
   [[nodiscard]] const Derived& self() const noexcept {
     return static_cast<const Derived&>(*this);
   }
 
-  [[nodiscard]] result<Backend*> active_backend() noexcept {
-    Backend* b = self().backend_ptr();
-    if (!b) {
+  [[nodiscard]] result<backend_access> active_backend() noexcept {
+    auto s = self().active_state();
+    if (!s) {
       return make_error(errc::not_connected,
                         "database or transaction handle is not active");
     }
-    return b;
+    return backend_access{std::move(s)};
   }
 
   template <typename Params>
@@ -1147,63 +1174,92 @@ class tx : public detail::executor_base<tx<Backend>, Backend> {
   tx& operator=(const tx&) = delete;
 
   tx(tx&& other) noexcept
-      : backend_(std::exchange(other.backend_, nullptr)),
+      : state_(std::move(other.state_)),
         active_(std::exchange(other.active_, false)) {}
 
   tx& operator=(tx&& other) noexcept {
     if (this != &other) {
-      if (active_ && backend_) {
-        (void)backend_->rollback();
-      }
-      backend_ = std::exchange(other.backend_, nullptr);
+      release_rollback();
+      state_ = std::move(other.state_);
       active_ = std::exchange(other.active_, false);
     }
     return *this;
   }
 
-  ~tx() {
-    if (active_ && backend_) {
-      (void)backend_->rollback();
-      active_ = false;
-      backend_ = nullptr;
-    }
-  }
+  ~tx() { release_rollback(); }
 
   [[nodiscard]] result<void> commit() {
-    if (!active_ || !backend_) {
+    if (!active_) {
       return make_error(errc::transaction_failed,
                         "transaction is no longer active");
     }
-    auto r = backend_->commit();
+    auto s = state_.lock();
+    if (!s || !s->backend.is_open()) {
+      active_ = false;
+      return make_error(errc::not_connected,
+                        "database connection is no longer open");
+    }
+    auto r = s->backend.commit();
     if (r) {
       active_ = false;
+      s->active_tx = false;
     }
     return r;
   }
 
   [[nodiscard]] result<void> rollback() {
-    if (!active_ || !backend_) {
+    if (!active_) {
       return make_error(errc::transaction_failed,
                         "transaction is no longer active");
     }
     active_ = false;
-    return backend_->rollback();
+    auto s = state_.lock();
+    if (!s || !s->backend.is_open()) {
+      return make_error(errc::not_connected,
+                        "database connection is no longer open");
+    }
+    s->active_tx = false;
+    return s->backend.rollback();
   }
 
-  [[nodiscard]] bool is_active() const noexcept { return active_; }
+  [[nodiscard]] bool is_active() const noexcept {
+    if (!active_) {
+      return false;
+    }
+    auto s = state_.lock();
+    return s && s->backend.is_open();
+  }
 
  private:
   friend class db<Backend>;
   friend class detail::executor_base<tx<Backend>, Backend>;
 
-  explicit tx(Backend* backend) noexcept
-      : backend_(backend), active_(backend != nullptr) {}
+  explicit tx(std::weak_ptr<detail::db_state<Backend>> state) noexcept
+      : state_(std::move(state)), active_(!state_.expired()) {}
 
-  [[nodiscard]] Backend* backend_ptr() noexcept {
-    return (active_ && backend_ && backend_->is_open()) ? backend_ : nullptr;
+  void release_rollback() noexcept {
+    if (active_) {
+      active_ = false;
+      if (auto s = state_.lock()) {
+        if (s->backend.is_open()) {
+          (void)s->backend.rollback();
+        }
+        s->active_tx = false;
+      }
+    }
+    state_.reset();
   }
 
-  Backend* backend_{nullptr};
+  [[nodiscard]] std::shared_ptr<detail::db_state<Backend>>
+  active_state() noexcept {
+    if (!active_) {
+      return nullptr;
+    }
+    auto s = state_.lock();
+    return (s && s->backend.is_open()) ? s : nullptr;
+  }
+
+  std::weak_ptr<detail::db_state<Backend>> state_{};
   bool active_{false};
 };
 
@@ -1235,32 +1291,79 @@ class db : public detail::executor_base<db<Backend>, Backend> {
   db(const db&) = delete;
   db& operator=(const db&) = delete;
   db(db&&) noexcept = default;
-  db& operator=(db&&) noexcept = default;
+  db& operator=(db&& other) noexcept {
+    if (this != &other) {
+      close();
+      state_ = std::move(other.state_);
+    }
+    return *this;
+  }
 
-  void close() noexcept { backend_.close(); }
+  void close() noexcept {
+    if (state_) {
+      state_->backend.close();
+      state_->active_tx = false;
+    }
+  }
 
-  [[nodiscard]] bool is_open() const noexcept { return backend_.is_open(); }
+  [[nodiscard]] bool is_open() const noexcept {
+    return state_ != nullptr && state_->backend.is_open();
+  }
 
-  [[nodiscard]] result<void> ping() { return backend_.ping(); }
+  [[nodiscard]] result<void> ping() {
+    if (!state_) {
+      return make_error(errc::not_connected, "database connection is not open");
+    }
+    return state_->backend.ping();
+  }
 
-  [[nodiscard]] Backend& backend() noexcept { return backend_; }
-  [[nodiscard]] const Backend& backend() const noexcept { return backend_; }
+  [[nodiscard]] bool in_transaction() const noexcept {
+    if (!state_ || !state_->backend.is_open()) {
+      return false;
+    }
+    if (state_->active_tx) {
+      return true;
+    }
+    if constexpr (requires(const Backend& b) {
+                    { b.in_transaction() } -> std::convertible_to<bool>;
+                  }) {
+      return state_->backend.in_transaction();
+    }
+    return false;
+  }
+
+  [[nodiscard]] Backend& backend() noexcept { return state_->backend; }
+  [[nodiscard]] const Backend& backend() const noexcept {
+    return state_->backend;
+  }
 
   [[nodiscard]] result<tx<Backend>> begin_transaction() {
-    auto r = backend_.begin();
+    if (!state_ || !state_->backend.is_open()) {
+      return make_error(errc::not_connected, "database connection is not open");
+    }
+    if (state_->active_tx) {
+      return make_error(errc::transaction_failed,
+                        "transaction is already active on this connection");
+    }
+    auto r = state_->backend.begin();
     if (!r) {
       return unexpected<error>(std::move(r).error());
     }
-    return tx<Backend>(&backend_);
+    state_->active_tx = true;
+    return tx<Backend>(state_);
   }
 
   template <typename Fn>
     requires std::invocable<Fn, tx<Backend>&>
   auto transaction(Fn&& fn) {
     using ret_t = std::remove_cvref_t<std::invoke_result_t<Fn, tx<Backend>&>>;
+    constexpr bool expected_error_ret =
+        detail::is_expected_v<ret_t> &&
+        std::constructible_from<typename detail::unwrap_expected_error_t<ret_t>,
+                                error>;
     auto handle = begin_transaction();
     if (!handle) {
-      if constexpr (detail::is_expected_v<ret_t>) {
+      if constexpr (expected_error_ret) {
         return ret_t(unexpect, std::move(handle).error());
       }
       else {
@@ -1275,7 +1378,7 @@ class db : public detail::executor_base<db<Backend>, Backend> {
       }
       return handle->commit();
     }
-    else if constexpr (detail::is_expected_v<ret_t>) {
+    else if constexpr (expected_error_ret) {
       auto res = std::invoke(std::forward<Fn>(fn), *handle);
       if (!res) {
         if (handle->is_active()) {
@@ -1307,13 +1410,16 @@ class db : public detail::executor_base<db<Backend>, Backend> {
   friend Backend;
   friend class detail::executor_base<db<Backend>, Backend>;
 
-  explicit db(Backend&& backend) noexcept : backend_(std::move(backend)) {}
+  explicit db(Backend&& backend)
+      : state_(std::make_shared<detail::db_state<Backend>>(
+            detail::db_state<Backend>{std::move(backend), false})) {}
 
-  [[nodiscard]] Backend* backend_ptr() noexcept {
-    return backend_.is_open() ? &backend_ : nullptr;
+  [[nodiscard]] std::shared_ptr<detail::db_state<Backend>>
+  active_state() noexcept {
+    return (state_ && state_->backend.is_open()) ? state_ : nullptr;
   }
 
-  Backend backend_{};
+  std::shared_ptr<detail::db_state<Backend>> state_{};
 };
 
 template <typename E>

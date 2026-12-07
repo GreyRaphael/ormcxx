@@ -15,7 +15,6 @@ enum class errc : std::uint16_t {
   not_connected,
   connection_failed,
   invalid_argument,
-  invalid_schema,
   invalid_sql,
   prepare_failed,
   bind_failed,
@@ -41,8 +40,6 @@ enum class errc : std::uint16_t {
       return "connection_failed";
     case errc::invalid_argument:
       return "invalid_argument";
-    case errc::invalid_schema:
-      return "invalid_schema";
     case errc::invalid_sql:
       return "invalid_sql";
     case errc::prepare_failed:
@@ -78,24 +75,53 @@ struct error {
   int native_code{0};
   std::string message{};
   std::string sql{};
+  std::string sqlstate{};
 
   [[nodiscard]] constexpr bool ok() const noexcept { return code == errc::ok; }
+
+  [[nodiscard]] bool is_unique_violation() const noexcept {
+    return sqlstate == "23505" || native_code == 1062 || native_code == 1169 ||
+           native_code == 2067 || native_code == 1555;
+  }
+
+  [[nodiscard]] bool is_serialization_or_deadlock() const noexcept {
+    return sqlstate == "40001" || sqlstate == "40P01" || native_code == 1213 ||
+           native_code == 1205 || native_code == 5 || native_code == 6;
+  }
+
+  [[nodiscard]] bool is_connection_error() const noexcept {
+    return code == errc::not_connected || code == errc::connection_failed ||
+           sqlstate.starts_with("08") || native_code == 2002 ||
+           native_code == 2003 || native_code == 2006 || native_code == 2013;
+  }
 
   bool operator==(const error&) const noexcept = default;
 
   [[nodiscard]] std::string describe() const {
     std::string out;
-    out.reserve(64 + message.size() + sql.size());
+    out.reserve(64 + message.size() + sql.size() + sqlstate.size());
     out.push_back('[');
     out.append(errc_name(code));
     out.push_back(']');
 
-    if (native_code != 0) {
-      out.append(" (code=");
-      char buf[32];
-      auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), native_code);
-      if (ec == std::errc{}) {
-        out.append(buf, ptr);
+    if (native_code != 0 || !sqlstate.empty()) {
+      out.append(" (");
+      bool need_sep = false;
+      if (native_code != 0) {
+        out.append("code=");
+        char buf[32];
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), native_code);
+        if (ec == std::errc{}) {
+          out.append(buf, ptr);
+        }
+        need_sep = true;
+      }
+      if (!sqlstate.empty()) {
+        if (need_sep) {
+          out.append(", ");
+        }
+        out.append("sqlstate=");
+        out.append(sqlstate);
       }
       out.push_back(')');
     }
@@ -117,9 +143,10 @@ struct error {
 [[nodiscard]] inline unexpected<error> make_error(errc code,
                                                   std::string message = {},
                                                   int native_code = 0,
-                                                  std::string sql = {}) {
-  return unexpected<error>(
-      error{code, native_code, std::move(message), std::move(sql)});
+                                                  std::string sql = {},
+                                                  std::string sqlstate = {}) {
+  return unexpected<error>(error{code, native_code, std::move(message),
+                                 std::move(sql), std::move(sqlstate)});
 }
 
 template <typename T = void>

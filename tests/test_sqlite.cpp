@@ -1000,4 +1000,69 @@ TEST_CASE("sqlite tx handles, executor concept, prepare, and lifetime safety") {
   auto orphan_res = orphan_pq->all(0);
   CHECK(!orphan_res.has_value());
   CHECK(orphan_res.error().code == ormcxx::errc::not_connected);
+
+  // Moving db while a tx handle is alive keeps tx usable; destroying db
+  // invalidates orphan tx safely without UAF.
+  {
+    auto db_tx_res = ormcxx::sqlite::open();
+    REQUIRE(db_tx_res.has_value());
+    REQUIRE(db_tx_res->create_table<User>().has_value());
+
+    auto t1 = db_tx_res->begin_transaction();
+    REQUIRE(t1.has_value());
+    CHECK(db_tx_res->in_transaction());
+
+    // Re-entrant begin_transaction on the same open session is rejected
+    auto t2 = db_tx_res->begin_transaction();
+    CHECK(!t2.has_value());
+    CHECK(t2.error().code == ormcxx::errc::transaction_failed);
+
+    auto moved_owner = std::move(*db_tx_res);
+    CHECK(moved_owner.in_transaction());
+    REQUIRE(t1->insert(User{0, "moved_tx", std::nullopt, 26, Status::Active})
+                .has_value());
+    REQUIRE(t1->commit().has_value());
+    CHECK(!moved_owner.in_transaction());
+    CHECK(moved_owner.from<User>().count().value() == 1);
+
+    // Custom non-ormcxx::error expected return in transaction()
+    auto custom_tx = moved_owner.transaction(
+        [](auto&) -> ormcxx::expected<int, std::string> { return 99; });
+    REQUIRE(custom_tx.has_value());
+    REQUIRE(custom_tx->has_value());
+    CHECK(**custom_tx == 99);
+  }
+
+  // Orphan tx outliving destroyed db must not UAF on execute/commit/dtor
+  std::optional<ormcxx::tx<ormcxx::sqlite>> orphan_tx;
+  {
+    auto temp_db = ormcxx::sqlite::open();
+    REQUIRE(temp_db.has_value());
+    auto tx_r = temp_db->begin_transaction();
+    REQUIRE(tx_r.has_value());
+    orphan_tx.emplace(std::move(*tx_r));
+  }
+  CHECK(!orphan_tx->is_active());
+  auto orphan_tx_exec = orphan_tx->execute("SELECT 1");
+  CHECK(!orphan_tx_exec.has_value());
+  CHECK(orphan_tx_exec.error().code == ormcxx::errc::not_connected);
+  auto orphan_tx_commit = orphan_tx->commit();
+  CHECK(!orphan_tx_commit.has_value());
+  CHECK(orphan_tx_commit.error().code == ormcxx::errc::not_connected);
+
+  // Over-long string decoded into std::array<char, N> returns buffer_limit_exceeded
+  {
+    struct FixedTag {
+      std::int64_t id{};
+      std::array<char, 4> code{};
+    };
+    auto fdb = ormcxx::sqlite::open();
+    REQUIRE(fdb.has_value());
+    REQUIRE(fdb->create_table<FixedTag>().has_value());
+    REQUIRE(fdb->execute("INSERT INTO FixedTag VALUES (1, 'TOOLONG')")
+                .has_value());
+    auto res = fdb->query<FixedTag>("SELECT id, code FROM FixedTag");
+    CHECK(!res.has_value());
+    CHECK(res.error().code == ormcxx::errc::buffer_limit_exceeded);
+  }
 }

@@ -10,35 +10,16 @@
 #define ORMCXX_DETAIL_CAT_IMPL(a, b) a##b
 #define ORMCXX_DETAIL_CAT(a, b) ORMCXX_DETAIL_CAT_IMPL(a, b)
 
-#define ORMCXX_DETAIL_EXPAND(x) x
-#define ORMCXX_DETAIL_CALL(Macro, Args) ORMCXX_DETAIL_EXPAND(Macro Args)
-#define ORMCXX_DETAIL_INVOKE(Macro, Args) ORMCXX_DETAIL_EXPAND(Macro Args)
-
-#define ORMCXX_DETAIL_FIELD_1(Member)                                          \
-  ::refl::field<&_ormcxx_entity_t::Member>()
-
-#define ORMCXX_DETAIL_FIELD_N(Member, ...)                                     \
-  ::refl::field<&_ormcxx_entity_t::Member>(__VA_ARGS__)
-
-#define ORMCXX_DETAIL_PICK_FIELD(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, \
-                                 _12, _13, _14, _15, _16, Name, ...)           \
-  Name
+#ifdef __COUNTER__
+#  define ORMCXX_DETAIL_UNIQUE_ID(Prefix) ORMCXX_DETAIL_CAT(Prefix, __COUNTER__)
+#else
+#  define ORMCXX_DETAIL_UNIQUE_ID(Prefix) ORMCXX_DETAIL_CAT(Prefix, __LINE__)
+#endif
 
 // Optional field descriptor helper used inside ORMCXX_TABLE /
-// ORMCXX_INTRUSIVE_TABLE; supports 0 to 15 trailing attributes per field.
-#define ORMCXX_FIELD(...)                                                      \
-  ORMCXX_DETAIL_INVOKE(                                                        \
-      ORMCXX_DETAIL_CALL(ORMCXX_DETAIL_PICK_FIELD,                             \
-                         (__VA_ARGS__, ORMCXX_DETAIL_FIELD_N,                  \
-                          ORMCXX_DETAIL_FIELD_N, ORMCXX_DETAIL_FIELD_N,        \
-                          ORMCXX_DETAIL_FIELD_N, ORMCXX_DETAIL_FIELD_N,        \
-                          ORMCXX_DETAIL_FIELD_N, ORMCXX_DETAIL_FIELD_N,        \
-                          ORMCXX_DETAIL_FIELD_N, ORMCXX_DETAIL_FIELD_N,        \
-                          ORMCXX_DETAIL_FIELD_N, ORMCXX_DETAIL_FIELD_N,        \
-                          ORMCXX_DETAIL_FIELD_N, ORMCXX_DETAIL_FIELD_N,        \
-                          ORMCXX_DETAIL_FIELD_N, ORMCXX_DETAIL_FIELD_N,        \
-                          ORMCXX_DETAIL_FIELD_1, _dummy)),                     \
-      (__VA_ARGS__))
+// ORMCXX_INTRUSIVE_TABLE; supports 0 or more trailing attributes per field.
+#define ORMCXX_FIELD(Member, ...)                                              \
+  ::refl::field<&_ormcxx_entity_t::Member>(__VA_ARGS__)
 
 // Non-intrusive entity metadata specialization (place in global scope).
 // Pass "" as TableName to fall back to refl::short_type_name<Type>().
@@ -79,11 +60,14 @@
   else                                                                         \
     static_cast<void>(0)
 
+#define ORMCXX_DETAIL_TRY_ASSIGN_IMPL(TmpVar, VarDecl, ...)                    \
+  auto&& TmpVar = (__VA_ARGS__);                                               \
+  if (!TmpVar) {                                                               \
+    return ::ormcxx::unexpected(::std::move(TmpVar).error());                  \
+  }                                                                            \
+  VarDecl = ::std::move(*TmpVar)
+
 // Unwrap expected<T, error> into VarDecl or return its error early.
 #define ORMCXX_TRY_ASSIGN(VarDecl, ...)                                        \
-  auto&& ORMCXX_DETAIL_CAT(_ormcxx_res_, __LINE__) = (__VA_ARGS__);            \
-  if (!ORMCXX_DETAIL_CAT(_ormcxx_res_, __LINE__)) {                            \
-    return ::ormcxx::unexpected(                                               \
-        ::std::move(ORMCXX_DETAIL_CAT(_ormcxx_res_, __LINE__)).error());       \
-  }                                                                            \
-  VarDecl = ::std::move(*ORMCXX_DETAIL_CAT(_ormcxx_res_, __LINE__))
+  ORMCXX_DETAIL_TRY_ASSIGN_IMPL(ORMCXX_DETAIL_UNIQUE_ID(_ormcxx_res_),         \
+                                VarDecl, __VA_ARGS__)

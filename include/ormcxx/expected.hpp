@@ -67,6 +67,12 @@ inline constexpr bool is_unexpected_v =
 template <typename T>
 struct is_expected : std::false_type {};
 
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+inline constexpr bool exceptions_enabled_v = true;
+#else
+inline constexpr bool exceptions_enabled_v = false;
+#endif
+
 template <typename E>
 [[noreturn]] inline void throw_bad_expected(E&& err) {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
@@ -193,15 +199,6 @@ struct expected_ops_base : expected_storage<T, E> {
   using base = expected_storage<T, E>;
   using base::base;
 
-  constexpr void destroy_active() noexcept {
-    if (this->has_val_) {
-      std::destroy_at(std::addressof(this->val_));
-    }
-    else {
-      std::destroy_at(std::addressof(this->err_));
-    }
-  }
-
   template <typename NewT, typename OldT, typename... Args>
   static constexpr void reinit_member(NewT& new_mem, OldT& old_mem,
                                       Args&&... args) {
@@ -230,8 +227,14 @@ struct expected_ops_base : expected_storage<T, E> {
 #endif
     }
     else {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+      static_assert(sizeof(NewT) == 0,
+                    "cannot safely reinitialize expected when neither type is "
+                    "nothrow-move-constructible");
+#else
       std::destroy_at(std::addressof(old_mem));
       std::construct_at(std::addressof(new_mem), std::forward<Args>(args)...);
+#endif
     }
   }
 
@@ -291,7 +294,10 @@ consteval smf_kind copy_assign_kind() {
   if constexpr (!std::is_copy_constructible_v<T> ||
                 !std::is_copy_assignable_v<T> ||
                 !std::is_copy_constructible_v<E> ||
-                !std::is_copy_assignable_v<E>) {
+                !std::is_copy_assignable_v<E> ||
+                (exceptions_enabled_v &&
+                 !std::is_nothrow_move_constructible_v<T> &&
+                 !std::is_nothrow_move_constructible_v<E>)) {
     return smf_kind::deleted;
   }
   else if constexpr (std::is_trivially_copy_constructible_v<T> &&
@@ -312,7 +318,10 @@ consteval smf_kind move_assign_kind() {
   if constexpr (!std::is_move_constructible_v<T> ||
                 !std::is_move_assignable_v<T> ||
                 !std::is_move_constructible_v<E> ||
-                !std::is_move_assignable_v<E>) {
+                !std::is_move_assignable_v<E> ||
+                (exceptions_enabled_v &&
+                 !std::is_nothrow_move_constructible_v<T> &&
+                 !std::is_nothrow_move_constructible_v<E>)) {
     return smf_kind::deleted;
   }
   else if constexpr (std::is_trivially_move_constructible_v<T> &&
@@ -534,6 +543,20 @@ struct is_expected<expected<T, E>> : std::true_type {};
 
 template <typename T>
 inline constexpr bool is_expected_v = is_expected<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+struct unwrap_expected_error {
+  using type = void;
+};
+
+template <typename T, typename E>
+struct unwrap_expected_error<expected<T, E>> {
+  using type = E;
+};
+
+template <typename T>
+using unwrap_expected_error_t =
+    typename unwrap_expected_error<std::remove_cvref_t<T>>::type;
 }  // namespace detail
 
 template <typename T, typename E>
@@ -614,7 +637,11 @@ class expected : private detail::expected_move_assign_base<T, E> {
   template <typename U = T>
     requires(!std::same_as<std::remove_cvref_t<U>, expected> &&
              !detail::is_unexpected_v<U> && std::constructible_from<T, U> &&
-             std::assignable_from<T&, U>)
+             std::assignable_from<T&, U> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_constructible_v<T, U> ||
+              std::is_nothrow_move_constructible_v<T> ||
+              std::is_nothrow_move_constructible_v<E>))
   constexpr expected& operator=(U&& v) {
     if (this->has_val_) {
       this->val_ = std::forward<U>(v);
@@ -628,7 +655,11 @@ class expected : private detail::expected_move_assign_base<T, E> {
 
   template <typename G>
     requires(std::constructible_from<E, const G&> &&
-             std::assignable_from<E&, const G&>)
+             std::assignable_from<E&, const G&> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_constructible_v<E, const G&> ||
+              std::is_nothrow_move_constructible_v<E> ||
+              std::is_nothrow_move_constructible_v<T>))
   constexpr expected& operator=(const unexpected<G>& e) {
     if (this->has_val_) {
       this->reinit_member(this->err_, this->val_, e.error());
@@ -641,7 +672,12 @@ class expected : private detail::expected_move_assign_base<T, E> {
   }
 
   template <typename G>
-    requires(std::constructible_from<E, G> && std::assignable_from<E&, G>)
+    requires(std::constructible_from<E, G> &&
+             std::assignable_from<E&, G> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_constructible_v<E, G> ||
+              std::is_nothrow_move_constructible_v<E> ||
+              std::is_nothrow_move_constructible_v<T>))
   constexpr expected& operator=(unexpected<G>&& e) {
     if (this->has_val_) {
       this->reinit_member(this->err_, this->val_, std::move(e).error());
@@ -654,7 +690,10 @@ class expected : private detail::expected_move_assign_base<T, E> {
   }
 
   template <typename... Args>
-    requires std::constructible_from<T, Args...>
+    requires(std::constructible_from<T, Args...> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_constructible_v<T, Args...> ||
+              std::is_nothrow_move_constructible_v<T>))
   constexpr T& emplace(Args&&... args) noexcept(
       std::is_nothrow_constructible_v<T, Args...>) {
     if (this->has_val_) {
@@ -668,7 +707,11 @@ class expected : private detail::expected_move_assign_base<T, E> {
   }
 
   template <typename U, typename... Args>
-    requires std::constructible_from<T, std::initializer_list<U>&, Args...>
+    requires(std::constructible_from<T, std::initializer_list<U>&, Args...> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_constructible_v<T, std::initializer_list<U>&,
+                                              Args...> ||
+              std::is_nothrow_move_constructible_v<T>))
   constexpr T& emplace(std::initializer_list<U> il, Args&&... args) noexcept(
       std::is_nothrow_constructible_v<T, std::initializer_list<U>&, Args...>) {
     if (this->has_val_) {
@@ -766,6 +809,76 @@ class expected : private detail::expected_move_assign_base<T, E> {
   [[nodiscard]] constexpr E error_or(G&& default_err) && {
     return this->has_val_ ? static_cast<E>(std::forward<G>(default_err))
                           : std::move(this->err_);
+  }
+
+  constexpr void swap(expected& other) noexcept(
+      std::is_nothrow_move_constructible_v<T>&& std::is_nothrow_swappable_v<T>&&
+          std::is_nothrow_move_constructible_v<E>&&
+              std::is_nothrow_swappable_v<E>)
+    requires(std::is_swappable_v<T> && std::is_swappable_v<E> &&
+             std::is_move_constructible_v<T> && std::is_move_constructible_v<E> &&
+             (!detail::exceptions_enabled_v ||
+              std::is_nothrow_move_constructible_v<T> ||
+              std::is_nothrow_move_constructible_v<E>))
+  {
+    if (this->has_val_ && other.has_val_) {
+      using std::swap;
+      swap(this->val_, other.val_);
+    }
+    else if (!this->has_val_ && !other.has_val_) {
+      using std::swap;
+      swap(this->err_, other.err_);
+    }
+    else if (this->has_val_ && !other.has_val_) {
+      other.swap(*this);
+    }
+    else {
+      if constexpr (std::is_nothrow_move_constructible_v<E>) {
+        E tmp_err(std::move(this->err_));
+        std::destroy_at(std::addressof(this->err_));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+          std::construct_at(std::addressof(this->val_), std::move(other.val_));
+        }
+        catch (...) {
+          std::construct_at(std::addressof(this->err_), std::move(tmp_err));
+          throw;
+        }
+#else
+        std::construct_at(std::addressof(this->val_), std::move(other.val_));
+#endif
+        this->has_val_ = true;
+        std::destroy_at(std::addressof(other.val_));
+        std::construct_at(std::addressof(other.err_), std::move(tmp_err));
+        other.has_val_ = false;
+      }
+      else {
+        T tmp_val(std::move(other.val_));
+        std::destroy_at(std::addressof(other.val_));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+          std::construct_at(std::addressof(other.err_), std::move(this->err_));
+        }
+        catch (...) {
+          std::construct_at(std::addressof(other.val_), std::move(tmp_val));
+          throw;
+        }
+#else
+        std::construct_at(std::addressof(other.err_), std::move(this->err_));
+#endif
+        other.has_val_ = false;
+        std::destroy_at(std::addressof(this->err_));
+        std::construct_at(std::addressof(this->val_), std::move(tmp_val));
+        this->has_val_ = true;
+      }
+    }
+  }
+
+  friend constexpr void swap(expected& x,
+                             expected& y) noexcept(noexcept(x.swap(y)))
+    requires requires { x.swap(y); }
+  {
+    x.swap(y);
   }
 
   // Monadic operations (C++23 aligned)
@@ -1146,6 +1259,62 @@ class expected<void, E> : private detail::expected_void_storage<E> {
     return *this;
   }
 
+  template <typename G>
+    requires(std::constructible_from<E, const G&> &&
+             std::assignable_from<E&, const G&>)
+  constexpr expected& operator=(const unexpected<G>& e) {
+    if (this->has_val_) {
+      std::construct_at(std::addressof(this->err_), e.error());
+      this->has_val_ = false;
+    }
+    else {
+      this->err_ = e.error();
+    }
+    return *this;
+  }
+
+  template <typename G>
+    requires(std::constructible_from<E, G> && std::assignable_from<E&, G>)
+  constexpr expected& operator=(unexpected<G>&& e) {
+    if (this->has_val_) {
+      std::construct_at(std::addressof(this->err_), std::move(e).error());
+      this->has_val_ = false;
+    }
+    else {
+      this->err_ = std::move(e).error();
+    }
+    return *this;
+  }
+
+  constexpr void swap(expected& other) noexcept(
+      std::is_nothrow_move_constructible_v<E>&& std::is_nothrow_swappable_v<E>)
+    requires(std::is_swappable_v<E> && std::is_move_constructible_v<E>)
+  {
+    if (this->has_val_ && other.has_val_) {
+      return;
+    }
+    if (!this->has_val_ && !other.has_val_) {
+      using std::swap;
+      swap(this->err_, other.err_);
+    }
+    else if (this->has_val_) {
+      std::construct_at(std::addressof(this->err_), std::move(other.err_));
+      this->has_val_ = false;
+      std::destroy_at(std::addressof(other.err_));
+      other.has_val_ = true;
+    }
+    else {
+      other.swap(*this);
+    }
+  }
+
+  friend constexpr void swap(expected& x,
+                             expected& y) noexcept(noexcept(x.swap(y)))
+    requires requires { x.swap(y); }
+  {
+    x.swap(y);
+  }
+
   constexpr void emplace() noexcept {
     if (!this->has_val_) {
       std::destroy_at(std::addressof(this->err_));
@@ -1229,6 +1398,17 @@ class expected<void, E> : private detail::expected_void_storage<E> {
   }
 
   template <typename F>
+  constexpr auto and_then(F&& f) const&& {
+    using U = std::remove_cvref_t<std::invoke_result_t<F>>;
+    static_assert(detail::is_expected_v<U>,
+                  "and_then callback must return an expected");
+    if (this->has_val_) {
+      return std::invoke(std::forward<F>(f));
+    }
+    return U(unexpect, std::move(this->err_));
+  }
+
+  template <typename F>
   constexpr auto transform(F&& f) & {
     using U = std::remove_cv_t<std::invoke_result_t<F>>;
     if constexpr (std::is_void_v<U>) {
@@ -1283,6 +1463,24 @@ class expected<void, E> : private detail::expected_void_storage<E> {
   }
 
   template <typename F>
+  constexpr auto transform(F&& f) const&& {
+    using U = std::remove_cv_t<std::invoke_result_t<F>>;
+    if constexpr (std::is_void_v<U>) {
+      if (this->has_val_) {
+        std::invoke(std::forward<F>(f));
+        return expected<void, E>();
+      }
+      return expected<void, E>(unexpect, std::move(this->err_));
+    }
+    else {
+      if (this->has_val_) {
+        return expected<U, E>(std::in_place, std::invoke(std::forward<F>(f)));
+      }
+      return expected<U, E>(unexpect, std::move(this->err_));
+    }
+  }
+
+  template <typename F>
   constexpr auto or_else(F&& f) & {
     using G = std::remove_cvref_t<std::invoke_result_t<F, E&>>;
     static_assert(detail::is_expected_v<G>,
@@ -1316,6 +1514,17 @@ class expected<void, E> : private detail::expected_void_storage<E> {
   }
 
   template <typename F>
+  constexpr auto or_else(F&& f) const&& {
+    using G = std::remove_cvref_t<std::invoke_result_t<F, const E&&>>;
+    static_assert(detail::is_expected_v<G>,
+                  "or_else callback must return an expected");
+    if (this->has_val_) {
+      return G();
+    }
+    return std::invoke(std::forward<F>(f), std::move(this->err_));
+  }
+
+  template <typename F>
   constexpr auto transform_error(F&& f) & {
     using G = std::remove_cv_t<std::invoke_result_t<F, E&>>;
     if (this->has_val_) {
@@ -1338,6 +1547,16 @@ class expected<void, E> : private detail::expected_void_storage<E> {
   template <typename F>
   constexpr auto transform_error(F&& f) && {
     using G = std::remove_cv_t<std::invoke_result_t<F, E&&>>;
+    if (this->has_val_) {
+      return expected<void, G>();
+    }
+    return expected<void, G>(
+        unexpect, std::invoke(std::forward<F>(f), std::move(this->err_)));
+  }
+
+  template <typename F>
+  constexpr auto transform_error(F&& f) const&& {
+    using G = std::remove_cv_t<std::invoke_result_t<F, const E&&>>;
     if (this->has_val_) {
       return expected<void, G>();
     }
