@@ -14,12 +14,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -51,6 +53,102 @@ struct duckdb_conn_holder {
 };
 
 class duckdb_instance_registry {
+ private:
+  struct registry_state {
+    std::mutex mu;
+    std::unordered_map<std::string, std::weak_ptr<duckdb_instance>> instances;
+  };
+
+  struct config_guard {
+    duckdb_config cfg{nullptr};
+    ~config_guard() {
+      if (cfg) {
+        duckdb_destroy_config(&cfg);
+      }
+    }
+  };
+
+  struct raw_db_guard {
+    duckdb_database handle{nullptr};
+    ~raw_db_guard() {
+      if (handle) {
+        duckdb_close(&handle);
+      }
+    }
+  };
+
+  [[nodiscard]] static std::shared_ptr<registry_state> shared_state() {
+    static auto state = std::make_shared<registry_state>();
+    return state;
+  }
+
+  [[nodiscard]] static std::string normalize_db_path(std::string_view path) {
+    std::error_code ec;
+    std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(path), ec);
+    if (ec) {
+      return std::filesystem::path(path).lexically_normal().string();
+    }
+    auto canon = std::filesystem::weakly_canonical(abs, ec);
+    if (!ec && !canon.empty()) {
+      return canon.lexically_normal().string();
+    }
+    return abs.lexically_normal().string();
+  }
+
+  [[nodiscard]] static std::string make_registry_key(
+      std::string_view canonical_path, bool read_only, std::size_t threads,
+      std::string_view memory_limit) {
+    std::string key(canonical_path);
+    key.push_back('|');
+    key.push_back(read_only ? 'R' : 'W');
+    key.push_back('|');
+    key.append(format_number(threads));
+    key.push_back('|');
+    key.append(memory_limit);
+    return key;
+  }
+
+  [[nodiscard]] static expected<duckdb_config, error> build_config(
+      bool read_only, std::size_t threads, std::string_view memory_limit,
+      config_guard& cfg_guard) {
+    if (!read_only && threads == 0 && memory_limit.empty()) {
+      return duckdb_config{nullptr};
+    }
+    duckdb_config cfg = nullptr;
+    if (duckdb_create_config(&cfg) == DuckDBError || !cfg) {
+      return make_error(errc::connection_failed,
+                        "duckdb_create_config failed");
+    }
+    cfg_guard.cfg = cfg;
+    if (read_only &&
+        duckdb_set_config(cfg, "access_mode", "READ_ONLY") == DuckDBError) {
+      return make_error(errc::invalid_argument,
+                        "failed to set duckdb access_mode = READ_ONLY");
+    }
+    if (threads > 0) {
+      char buf[32];
+      auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), threads);
+      if (ec != std::errc{}) {
+        return make_error(errc::invalid_argument,
+                          "invalid duckdb threads count");
+      }
+      *ptr = '\0';
+      if (duckdb_set_config(cfg, "threads", buf) == DuckDBError) {
+        return make_error(errc::invalid_argument,
+                          "failed to set duckdb threads option");
+      }
+    }
+    if (!memory_limit.empty()) {
+      const std::string mem_str(memory_limit);
+      if (duckdb_set_config(cfg, "memory_limit", mem_str.c_str()) ==
+          DuckDBError) {
+        return make_error(errc::invalid_argument,
+                          "failed to set duckdb memory_limit option");
+      }
+    }
+    return cfg;
+  }
+
  public:
   static duckdb_instance_registry& get() {
     static duckdb_instance_registry instance;
@@ -58,23 +156,40 @@ class duckdb_instance_registry {
   }
 
   [[nodiscard]] expected<std::shared_ptr<duckdb_instance>, error> open(
-      std::string_view database) {
+      std::string_view database, bool read_only = false,
+      std::size_t threads = 0, std::string_view memory_limit = {}) {
     if (database == ":memory:") {
-      return open_isolated(nullptr);
+      config_guard cfg_guard;
+      auto cfg_res = build_config(read_only, threads, memory_limit, cfg_guard);
+      if (!cfg_res) {
+        return unexpected<error>(std::move(cfg_res).error());
+      }
+      return open_isolated(nullptr, *cfg_res);
     }
 
-    const std::string key(database);
-    std::scoped_lock lock(mu_);
-    if (auto it = instances_.find(key); it != instances_.end()) {
+    const std::string canonical = normalize_db_path(database);
+    const std::string key =
+        make_registry_key(canonical, read_only, threads, memory_limit);
+    auto st = shared_state();
+
+    std::scoped_lock lock(st->mu);
+    if (auto it = st->instances.find(key); it != st->instances.end()) {
       if (auto existing = it->second.lock()) {
         return existing;
       }
-      instances_.erase(it);
+      st->instances.erase(it);
+    }
+
+    config_guard cfg_guard;
+    auto cfg_res = build_config(read_only, threads, memory_limit, cfg_guard);
+    if (!cfg_res) {
+      return unexpected<error>(std::move(cfg_res).error());
     }
 
     duckdb_database raw = nullptr;
     char* errmsg = nullptr;
-    if (duckdb_open_ext(key.c_str(), &raw, nullptr, &errmsg) == DuckDBError) {
+    if (duckdb_open_ext(canonical.c_str(), &raw, *cfg_res, &errmsg) ==
+        DuckDBError) {
       std::string msg = errmsg ? std::string(errmsg) : "duckdb_open_ext failed";
       if (errmsg) {
         duckdb_free(errmsg);
@@ -86,23 +201,28 @@ class duckdb_instance_registry {
     }
 
     raw_db_guard guard{raw};
-    auto deleter = [this, key](duckdb_instance* ptr) noexcept {
+    auto deleter = [st, key](duckdb_instance* ptr) noexcept {
+      duckdb_database handle_to_close = nullptr;
+      if (ptr) {
+        handle_to_close = ptr->handle;
+        ptr->handle = nullptr;
+      }
       {
-        std::scoped_lock lk(mu_);
-        if (ptr && ptr->handle) {
-          duckdb_close(&ptr->handle);
+        std::scoped_lock lk(st->mu);
+        auto it = st->instances.find(key);
+        if (it != st->instances.end() && it->second.expired()) {
+          st->instances.erase(it);
         }
-        auto it = instances_.find(key);
-        if (it != instances_.end() && it->second.expired()) {
-          instances_.erase(it);
-        }
+      }
+      if (handle_to_close) {
+        duckdb_close(&handle_to_close);
       }
       delete ptr;
     };
     std::shared_ptr<duckdb_instance> inst(new duckdb_instance{raw},
                                           std::move(deleter));
     guard.handle = nullptr;
-    instances_.insert_or_assign(key, inst);
+    st->instances.insert_or_assign(key, inst);
     return inst;
   }
 
@@ -132,37 +252,11 @@ class duckdb_instance_registry {
     guard.handle = nullptr;
     return inst;
   }
-
- private:
-  struct raw_db_guard {
-    duckdb_database handle{nullptr};
-    ~raw_db_guard() {
-      if (handle) {
-        duckdb_close(&handle);
-      }
-    }
-  };
-
-  std::mutex mu_;
-  std::unordered_map<std::string, std::weak_ptr<duckdb_instance>> instances_;
 };
 
 template <typename T>
 [[nodiscard]] inline const T* chunk_col_data(void* raw) noexcept {
   return static_cast<const T*>(raw);
-}
-
-template <typename Num>
-[[nodiscard]] inline expected<Num, error> parse_duckdb_num(
-    std::string_view sv, const char* msg) {
-  Num val{};
-  const char* begin = sv.data();
-  const char* end = sv.data() + sv.size();
-  auto [ptr, ec] = std::from_chars(begin, end, val);
-  if (ec != std::errc{} || ptr != end) {
-    return make_error(errc::type_conversion_failed, msg);
-  }
-  return val;
 }
 
 [[nodiscard]] inline std::string format_uint128(std::uint64_t hi,
@@ -301,24 +395,6 @@ template <typename SignedInt>
                     "DuckDB UHUGEINT value out of uint64 range");
 }
 
-[[nodiscard]] inline std::string format_signed_int(std::int64_t v) {
-  char buf[32];
-  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-  return (ec == std::errc{}) ? std::string(buf, ptr) : std::string{};
-}
-
-[[nodiscard]] inline std::string format_unsigned_int(std::uint64_t v) {
-  char buf[32];
-  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-  return (ec == std::errc{}) ? std::string(buf, ptr) : std::string{};
-}
-
-[[nodiscard]] inline std::string format_double_val(double v) {
-  char buf[64];
-  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-  return (ec == std::errc{}) ? std::string(buf, ptr) : std::string{};
-}
-
 [[nodiscard]] inline std::string format_duckdb_date(duckdb_date d) {
   const duckdb_date_struct ds = duckdb_from_date(d);
   char buf[32];
@@ -387,7 +463,7 @@ template <typename SignedInt>
 
 class duckdb_row_reader {
  public:
-  explicit duckdb_row_reader(duckdb_data_chunk chunk) noexcept
+  explicit duckdb_row_reader(duckdb_data_chunk chunk)
       : col_count_(static_cast<std::size_t>(
             duckdb_data_chunk_get_column_count(chunk))) {
     cols_.reserve(col_count_);
@@ -432,24 +508,30 @@ class duckdb_row_reader {
       case DUCKDB_TYPE_TINYINT:
       case DUCKDB_TYPE_SMALLINT:
       case DUCKDB_TYPE_INTEGER:
-      case DUCKDB_TYPE_BIGINT:
-      case DUCKDB_TYPE_HUGEINT: {
+      case DUCKDB_TYPE_BIGINT: {
         auto v = get_i64(col);
         if (!v) {
           return unexpected<error>(std::move(v).error());
         }
         return *v != 0;
       }
+      case DUCKDB_TYPE_HUGEINT: {
+        const auto v = chunk_col_data<duckdb_hugeint>(cm.data)[row_];
+        return v.upper != 0 || v.lower != 0;
+      }
       case DUCKDB_TYPE_UTINYINT:
       case DUCKDB_TYPE_USMALLINT:
       case DUCKDB_TYPE_UINTEGER:
-      case DUCKDB_TYPE_UBIGINT:
-      case DUCKDB_TYPE_UHUGEINT: {
+      case DUCKDB_TYPE_UBIGINT: {
         auto v = get_u64(col);
         if (!v) {
           return unexpected<error>(std::move(v).error());
         }
         return *v != 0;
+      }
+      case DUCKDB_TYPE_UHUGEINT: {
+        const auto v = chunk_col_data<duckdb_uhugeint>(cm.data)[row_];
+        return v.upper != 0 || v.lower != 0;
       }
       case DUCKDB_TYPE_FLOAT:
         return chunk_col_data<float>(cm.data)[row_] != 0.0f;
@@ -519,7 +601,7 @@ class duckdb_row_reader {
         return uhugeint_to_i64(chunk_col_data<duckdb_uhugeint>(cm.data)[row_]);
       case DUCKDB_TYPE_VARCHAR: {
         duckdb_string_t s = chunk_col_data<duckdb_string_t>(cm.data)[row_];
-        return parse_duckdb_num<std::int64_t>(
+        return parse_strict_number<std::int64_t>(
             string_t_view(s), "cannot convert DuckDB text to int64");
       }
       default:
@@ -568,7 +650,7 @@ class duckdb_row_reader {
         return uhugeint_to_u64(chunk_col_data<duckdb_uhugeint>(cm.data)[row_]);
       case DUCKDB_TYPE_VARCHAR: {
         duckdb_string_t s = chunk_col_data<duckdb_string_t>(cm.data)[row_];
-        return parse_duckdb_num<std::uint64_t>(
+        return parse_strict_number<std::uint64_t>(
             string_t_view(s), "cannot convert DuckDB text to uint64");
       }
       default:
@@ -622,8 +704,8 @@ class duckdb_row_reader {
       }
       case DUCKDB_TYPE_VARCHAR: {
         duckdb_string_t s = chunk_col_data<duckdb_string_t>(cm.data)[row_];
-        return parse_duckdb_num<double>(string_t_view(s),
-                                        "cannot convert DuckDB text to double");
+        return parse_strict_number<double>(
+            string_t_view(s), "cannot convert DuckDB text to double");
       }
       default:
         return make_error(errc::type_conversion_failed,
@@ -654,7 +736,7 @@ class duckdb_row_reader {
         if (!v) {
           return unexpected<error>(std::move(v).error());
         }
-        return format_signed_int(*v);
+        return format_number(*v);
       }
       case DUCKDB_TYPE_UTINYINT:
       case DUCKDB_TYPE_USMALLINT:
@@ -664,17 +746,17 @@ class duckdb_row_reader {
         if (!v) {
           return unexpected<error>(std::move(v).error());
         }
-        return format_unsigned_int(*v);
+        return format_number(*v);
       }
       case DUCKDB_TYPE_HUGEINT:
         return format_hugeint(chunk_col_data<duckdb_hugeint>(cm.data)[row_]);
       case DUCKDB_TYPE_UHUGEINT:
         return format_uhugeint(chunk_col_data<duckdb_uhugeint>(cm.data)[row_]);
       case DUCKDB_TYPE_FLOAT:
-        return format_double_val(
+        return format_number(
             static_cast<double>(chunk_col_data<float>(cm.data)[row_]));
       case DUCKDB_TYPE_DOUBLE:
-        return format_double_val(chunk_col_data<double>(cm.data)[row_]);
+        return format_number(chunk_col_data<double>(cm.data)[row_]);
       case DUCKDB_TYPE_DECIMAL:
         return format_decimal_hugeint(decimal_raw_hugeint(cm),
                                       cm.decimal_scale);
@@ -692,9 +774,11 @@ class duckdb_row_reader {
       case DUCKDB_TYPE_TIMESTAMP_MS:
         return format_duckdb_timestamp(duckdb_timestamp{
             chunk_col_data<std::int64_t>(cm.data)[row_] * 1000LL});
-      case DUCKDB_TYPE_TIMESTAMP_NS:
-        return format_duckdb_timestamp(duckdb_timestamp{
-            chunk_col_data<std::int64_t>(cm.data)[row_] / 1000LL});
+      case DUCKDB_TYPE_TIMESTAMP_NS: {
+        const auto ns = chunk_col_data<std::int64_t>(cm.data)[row_];
+        const auto us = (ns >= 0) ? (ns / 1000LL) : ((ns - 999LL) / 1000LL);
+        return format_duckdb_timestamp(duckdb_timestamp{us});
+      }
       default:
         return make_error(errc::type_conversion_failed,
                           "cannot convert DuckDB column to string");
@@ -872,6 +956,10 @@ class duckdb {
 
   template <typename Self = duckdb>
   [[nodiscard]] static result<db<Self>> open_shared(const db<Self>& other) {
+    if (!other.is_open()) {
+      return make_error(errc::not_connected,
+                        "source duckdb connection is not open");
+    }
     Self b;
     auto r = b.open_shared_from(other.backend());
     if (!r) {
@@ -909,50 +997,8 @@ class duckdb {
     }
     close();
 
-    expected<std::shared_ptr<detail::duckdb_instance>, error> inst_res =
-        make_error(errc::connection_failed, "uninitialized");
-
-    if (!opts.read_only && opts.threads == 0 && opts.memory_limit.empty()) {
-      inst_res = detail::duckdb_instance_registry::get().open(opts.path);
-    }
-    else {
-      duckdb_config cfg = nullptr;
-      if (duckdb_create_config(&cfg) == DuckDBError || !cfg) {
-        return make_error(errc::connection_failed,
-                          "duckdb_create_config failed");
-      }
-      config_guard cfg_guard{cfg};
-      if (opts.read_only &&
-          duckdb_set_config(cfg, "access_mode", "READ_ONLY") == DuckDBError) {
-        return make_error(errc::invalid_argument,
-                          "failed to set duckdb access_mode = READ_ONLY");
-      }
-      if (opts.threads > 0) {
-        char buf[32];
-        auto [ptr, ec] =
-            std::to_chars(buf, buf + sizeof(buf), opts.threads);
-        if (ec != std::errc{}) {
-          return make_error(errc::invalid_argument,
-                            "invalid duckdb threads count");
-        }
-        *ptr = '\0';
-        if (duckdb_set_config(cfg, "threads", buf) == DuckDBError) {
-          return make_error(errc::invalid_argument,
-                            "failed to set duckdb threads option");
-        }
-      }
-      if (!opts.memory_limit.empty() &&
-          duckdb_set_config(cfg, "memory_limit",
-                            opts.memory_limit.c_str()) == DuckDBError) {
-        return make_error(errc::invalid_argument,
-                          "failed to set duckdb memory_limit option");
-      }
-      const char* target =
-          opts.path == ":memory:" ? nullptr : opts.path.c_str();
-      inst_res =
-          detail::duckdb_instance_registry::open_isolated(target, cfg);
-    }
-
+    auto inst_res = detail::duckdb_instance_registry::get().open(
+        opts.path, opts.read_only, opts.threads, opts.memory_limit);
     if (!inst_res) {
       return unexpected<error>(std::move(inst_res).error());
     }
@@ -972,6 +1018,10 @@ class duckdb {
   [[nodiscard]] bool is_open() const noexcept {
     return holder_ != nullptr && holder_->conn != nullptr &&
            holder_->db != nullptr;
+  }
+
+  [[nodiscard]] bool in_transaction() const noexcept {
+    return is_open() && in_tx_;
   }
 
   [[nodiscard]] result<void> ping() {
@@ -1149,15 +1199,6 @@ class duckdb {
   }
 
  private:
-  struct config_guard {
-    duckdb_config cfg{nullptr};
-    ~config_guard() {
-      if (cfg) {
-        duckdb_destroy_config(&cfg);
-      }
-    }
-  };
-
   struct conn_guard {
     duckdb_connection conn{nullptr};
     ~conn_guard() {

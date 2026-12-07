@@ -13,6 +13,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <limits>
 #include <memory>
@@ -70,24 +71,24 @@ class pg_row_reader {
     if (col >= col_count_) {
       return make_error(errc::fetch_failed, "column index out of range");
     }
-    return parse_num<std::int64_t>(field_view(col),
-                                   "cannot convert PostgreSQL text to int64");
+    return parse_strict_number<std::int64_t>(
+        field_view(col), "cannot convert PostgreSQL text to int64");
   }
 
   [[nodiscard]] expected<std::uint64_t, error> get_u64(std::size_t col) const {
     if (col >= col_count_) {
       return make_error(errc::fetch_failed, "column index out of range");
     }
-    return parse_num<std::uint64_t>(field_view(col),
-                                    "cannot convert PostgreSQL text to uint64");
+    return parse_strict_number<std::uint64_t>(
+        field_view(col), "cannot convert PostgreSQL text to uint64");
   }
 
   [[nodiscard]] expected<double, error> get_double(std::size_t col) const {
     if (col >= col_count_) {
       return make_error(errc::fetch_failed, "column index out of range");
     }
-    return parse_num<double>(field_view(col),
-                             "cannot convert PostgreSQL text to double");
+    return parse_strict_number<double>(
+        field_view(col), "cannot convert PostgreSQL text to double");
   }
 
   [[nodiscard]] expected<std::string, error> get_string(std::size_t col) const {
@@ -103,28 +104,31 @@ class pg_row_reader {
       return make_error(errc::fetch_failed, "column index out of range");
     }
     const int c = static_cast<int>(col);
-    const auto sv = field_view(col);
-    if (PQfformat(res_, c) == 0 && sv.size() >= 2 && sv[0] == '\\' &&
-        (sv[1] == 'x' || sv[1] == 'X')) {
-      const std::string_view hex = sv.substr(2);
-      if (hex.size() % 2 != 0) {
+    if (PQfformat(res_, c) == 0) {
+      const char* raw = PQgetvalue(res_, row_, c);
+      if (!raw) {
+        return blob{};
+      }
+      std::size_t out_len = 0;
+      unsigned char* decoded = PQunescapeBytea(
+          reinterpret_cast<const unsigned char*>(raw), &out_len);
+      if (!decoded) {
         return make_error(errc::type_conversion_failed,
-                          "invalid PostgreSQL bytea hex length");
+                          "failed to decode PostgreSQL bytea column");
       }
-      blob out;
-      out.reserve(hex.size() / 2);
-      for (std::size_t i = 0; i < hex.size(); i += 2) {
-        const int hi = hex_nibble(hex[i]);
-        const int lo = hex_nibble(hex[i + 1]);
-        if (hi < 0 || lo < 0) {
-          return make_error(errc::type_conversion_failed,
-                            "invalid hex digit in PostgreSQL bytea");
+      struct pq_mem_guard {
+        void* ptr{nullptr};
+        ~pq_mem_guard() {
+          if (ptr) {
+            PQfreemem(ptr);
+          }
         }
-        out.push_back(static_cast<std::byte>((hi << 4) | lo));
-      }
-      return out;
+      } mem_guard{decoded};
+      const auto* bytes = reinterpret_cast<const std::byte*>(decoded);
+      return blob(bytes, bytes + out_len);
     }
 
+    const auto sv = field_view(col);
     blob out(sv.size());
     for (std::size_t i = 0; i < sv.size(); ++i) {
       out[i] = static_cast<std::byte>(sv[i]);
@@ -143,32 +147,6 @@ class pg_row_reader {
     return std::string_view(ptr, static_cast<std::size_t>(len));
   }
 
-  [[nodiscard]] static constexpr int hex_nibble(char c) noexcept {
-    if (c >= '0' && c <= '9') {
-      return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-      return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-      return c - 'A' + 10;
-    }
-    return -1;
-  }
-
-  template <typename Num>
-  [[nodiscard]] static expected<Num, error> parse_num(std::string_view sv,
-                                                      const char* msg) {
-    Num val{};
-    const char* begin = sv.data();
-    const char* end = sv.data() + sv.size();
-    auto [ptr, ec] = std::from_chars(begin, end, val);
-    if (ec != std::errc{} || ptr != end) {
-      return make_error(errc::type_conversion_failed, msg);
-    }
-    return val;
-  }
-
   PGresult* res_{nullptr};
   int row_{0};
   std::size_t col_count_{0};
@@ -184,6 +162,12 @@ struct postgresql_options {
   std::uint16_t port{5432};
   int timeout_seconds{5};
   std::string sslmode{};
+  std::string sslrootcert{};
+  std::string sslcert{};
+  std::string sslkey{};
+  std::string application_name{};
+  int statement_timeout_ms{0};
+  int keepalives_idle{0};
 };
 
 class postgresql {
@@ -249,14 +233,15 @@ class postgresql {
       if (!bind_res) {
         return bind_res;
       }
-      PGresult* res = PQexecPrepared(
-          conn_, stmt_name_.c_str(), static_cast<int>(params.size()),
-          params.empty() ? nullptr : bound.values.data(),
-          params.empty() ? nullptr : bound.lengths.data(),
-          params.empty() ? nullptr : bound.formats.data(), 0);
-      result_guard guard{res};
-      return postgresql::consume_result_rows(conn_, res, sql_,
-                                             std::forward<RowCallback>(on_row));
+      if (PQsendQueryPrepared(
+              conn_, stmt_name_.c_str(), static_cast<int>(params.size()),
+              params.empty() ? nullptr : bound.values.data(),
+              params.empty() ? nullptr : bound.lengths.data(),
+              params.empty() ? nullptr : bound.formats.data(), 0) == 0) {
+        return postgresql::make_conn_error(conn_, errc::execute_failed, sql_);
+      }
+      return postgresql::stream_result_rows(conn_, sql_,
+                                            std::forward<RowCallback>(on_row));
     }
 
    private:
@@ -274,11 +259,15 @@ class postgresql {
     }
 
     void deallocate() noexcept {
-      if (is_usable()) {
-        const std::string cmd = "DEALLOCATE " + stmt_name_;
-        PGresult* res = PQexec(conn_, cmd.c_str());
-        if (res) {
-          PQclear(res);
+      if (is_usable() && PQtransactionStatus(conn_) == PQTRANS_IDLE) {
+        char cmd[64];
+        const int n = std::snprintf(cmd, sizeof(cmd), "DEALLOCATE %s",
+                                    stmt_name_.c_str());
+        if (n > 0 && static_cast<std::size_t>(n) < sizeof(cmd)) {
+          PGresult* res = PQexec(conn_, cmd);
+          if (res) {
+            PQclear(res);
+          }
         }
       }
       conn_ = nullptr;
@@ -324,6 +313,8 @@ class postgresql {
     std::vector<const char*> vals;
     std::string port_str;
     std::string timeout_str;
+    std::string options_str;
+    std::string keepalives_idle_str;
 
     auto add_kv = [&](const char* k, const char* v) {
       keys.push_back(k);
@@ -343,15 +334,37 @@ class postgresql {
       add_kv("dbname", opts.database.c_str());
     }
     if (opts.port > 0) {
-      port_str = format_uint(opts.port);
+      port_str = detail::format_number(opts.port);
       add_kv("port", port_str.c_str());
     }
     if (opts.timeout_seconds > 0) {
-      timeout_str = format_int(opts.timeout_seconds);
+      timeout_str = detail::format_number(opts.timeout_seconds);
       add_kv("connect_timeout", timeout_str.c_str());
     }
     if (!opts.sslmode.empty()) {
       add_kv("sslmode", opts.sslmode.c_str());
+    }
+    if (!opts.sslrootcert.empty()) {
+      add_kv("sslrootcert", opts.sslrootcert.c_str());
+    }
+    if (!opts.sslcert.empty()) {
+      add_kv("sslcert", opts.sslcert.c_str());
+    }
+    if (!opts.sslkey.empty()) {
+      add_kv("sslkey", opts.sslkey.c_str());
+    }
+    if (!opts.application_name.empty()) {
+      add_kv("application_name", opts.application_name.c_str());
+    }
+    if (opts.statement_timeout_ms > 0) {
+      options_str =
+          "-c statement_timeout=" + detail::format_number(opts.statement_timeout_ms);
+      add_kv("options", options_str.c_str());
+    }
+    if (opts.keepalives_idle > 0) {
+      add_kv("keepalives", "1");
+      keepalives_idle_str = detail::format_number(opts.keepalives_idle);
+      add_kv("keepalives_idle", keepalives_idle_str.c_str());
     }
     add_kv("client_encoding", "UTF8");
     keys.push_back(nullptr);
@@ -385,6 +398,10 @@ class postgresql {
 
   [[nodiscard]] bool is_open() const noexcept { return conn_ != nullptr; }
 
+  [[nodiscard]] bool in_transaction() const noexcept {
+    return conn_ != nullptr && PQtransactionStatus(conn_) != PQTRANS_IDLE;
+  }
+
   [[nodiscard]] result<void> ping() {
     if (!conn_) {
       return make_error(errc::not_connected,
@@ -413,7 +430,7 @@ class postgresql {
     static std::atomic<std::uint64_t> counter{0};
     const std::uint64_t id = counter.fetch_add(1, std::memory_order_relaxed) + 1;
     std::string stmt_name =
-        "ormcxx_ps_" + format_uint(static_cast<std::size_t>(id));
+        "ormcxx_ps_" + detail::format_number(id);
     const std::string sql_str(sql);
     PGresult* prep =
         PQprepare(conn_, stmt_name.c_str(), sql_str.c_str(), 0, nullptr);
@@ -580,14 +597,14 @@ class postgresql {
       return bind_res;
     }
 
-    PGresult* res = PQexecParams(
-        conn_, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
-        params.empty() ? nullptr : bound.values.data(),
-        params.empty() ? nullptr : bound.lengths.data(),
-        params.empty() ? nullptr : bound.formats.data(), 0);
-    result_guard guard{res};
-    return consume_result_rows(conn_, res, sql,
-                               std::forward<RowCallback>(on_row));
+    if (PQsendQueryParams(
+            conn_, sql_str.c_str(), static_cast<int>(params.size()), nullptr,
+            params.empty() ? nullptr : bound.values.data(),
+            params.empty() ? nullptr : bound.lengths.data(),
+            params.empty() ? nullptr : bound.formats.data(), 0) == 0) {
+      return make_conn_error(conn_, errc::execute_failed, sql);
+    }
+    return stream_result_rows(conn_, sql, std::forward<RowCallback>(on_row));
   }
 
  private:
@@ -602,23 +619,10 @@ class postgresql {
 
   struct prepared_params {
     std::deque<std::string> text_storage;
-    std::deque<blob> blob_storage;
     std::vector<const char*> values;
     std::vector<int> lengths;
     std::vector<int> formats;
   };
-
-  [[nodiscard]] static std::string format_int(int v) {
-    char buf[32];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-    return ec == std::errc{} ? std::string(buf, ptr) : std::string{};
-  }
-
-  [[nodiscard]] static std::string format_uint(std::size_t v) {
-    char buf[32];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-    return ec == std::errc{} ? std::string(buf, ptr) : std::string{};
-  }
 
   [[nodiscard]] static unexpected<error> make_conn_error(PGconn* conn,
                                                          errc code,
@@ -634,8 +638,10 @@ class postgresql {
       return make_conn_error(conn, code, sql);
     }
     const char* msg = PQresultErrorMessage(res);
+    const char* st = PQresultErrorField(res, PG_DIAG_SQLSTATE);
     return make_error(code, msg ? std::string(msg) : std::string{},
-                      static_cast<int>(PQresultStatus(res)), std::string(sql));
+                      static_cast<int>(PQresultStatus(res)), std::string(sql),
+                      st ? std::string(st) : std::string{});
   }
 
   [[nodiscard]] result<void> exec_tx(const char* sql) {
@@ -674,32 +680,74 @@ class postgresql {
   }
 
   template <typename RowCallback>
-  [[nodiscard]] static result<void> consume_result_rows(
-      PGconn* conn, PGresult* res, std::string_view sql, RowCallback&& on_row) {
-    if (!res) {
-      return make_conn_error(conn, errc::fetch_failed, sql);
-    }
+  [[nodiscard]] static result<void> stream_result_rows(
+      PGconn* conn, std::string_view sql, RowCallback&& on_row) {
+    (void)PQsetSingleRowMode(conn);
 
-    const ExecStatusType st = PQresultStatus(res);
-    if (st == PGRES_COMMAND_OK) {
-      return {};
-    }
-    if (st != PGRES_TUPLES_OK) {
-      return make_result_error(conn, res, errc::fetch_failed, sql);
-    }
-
-    const int ntuples = PQntuples(res);
-    for (int row = 0; row < ntuples; ++row) {
-      detail::pg_row_reader reader(res, row);
-      auto rr = on_row(reader);
-      if (!rr) {
-        return unexpected<error>(std::move(rr).error());
-      }
-      if constexpr (std::same_as<decltype(rr), result<bool>>) {
-        if (!*rr) {
-          break;
+    struct drain_guard {
+      PGconn* c{nullptr};
+      bool cancel_on_exit{false};
+      ~drain_guard() {
+        if (!c) {
+          return;
+        }
+        if (cancel_on_exit) {
+          if (PGcancel* cancel = PQgetCancel(c)) {
+            char errbuf[256];
+            (void)PQcancel(cancel, errbuf, sizeof(errbuf));
+            PQfreeCancel(cancel);
+          }
+        }
+        while (PGresult* rem = PQgetResult(c)) {
+          PQclear(rem);
         }
       }
+    } dguard{conn, false};
+
+    bool had_result = false;
+    while (PGresult* res = PQgetResult(conn)) {
+      had_result = true;
+      result_guard rguard{res};
+      const ExecStatusType st = PQresultStatus(res);
+      if (st == PGRES_SINGLE_TUPLE) {
+        detail::pg_row_reader reader(res, 0);
+        auto rr = on_row(reader);
+        if (!rr) {
+          dguard.cancel_on_exit = true;
+          return unexpected<error>(std::move(rr).error());
+        }
+        if constexpr (std::same_as<decltype(rr), result<bool>>) {
+          if (!*rr) {
+            dguard.cancel_on_exit = true;
+            return {};
+          }
+        }
+      }
+      else if (st == PGRES_TUPLES_OK) {
+        const int ntuples = PQntuples(res);
+        for (int row = 0; row < ntuples; ++row) {
+          detail::pg_row_reader reader(res, row);
+          auto rr = on_row(reader);
+          if (!rr) {
+            return unexpected<error>(std::move(rr).error());
+          }
+          if constexpr (std::same_as<decltype(rr), result<bool>>) {
+            if (!*rr) {
+              return {};
+            }
+          }
+        }
+      }
+      else if (st == PGRES_COMMAND_OK) {
+        // Continue draining until PQgetResult returns nullptr.
+      }
+      else {
+        return make_result_error(conn, res, errc::fetch_failed, sql);
+      }
+    }
+
+    if (!had_result) {
+      return make_conn_error(conn, errc::fetch_failed, sql);
     }
     return {};
   }
@@ -742,8 +790,7 @@ class postgresql {
               out.values[i] = out.text_storage.back().c_str();
             }
             else if constexpr (std::same_as<V, std::string>) {
-              out.text_storage.push_back(val);
-              out.values[i] = out.text_storage.back().c_str();
+              out.values[i] = val.c_str();
             }
             else if constexpr (std::same_as<V, blob>) {
               if (val.size() >
@@ -751,13 +798,12 @@ class postgresql {
                 err = true;
                 return;
               }
-              out.blob_storage.push_back(val);
-              const auto& stored = out.blob_storage.back();
+              static constexpr char empty_byte = '\0';
               out.formats[i] = 1;
-              out.lengths[i] = static_cast<int>(stored.size());
-              out.values[i] = stored.empty()
-                                  ? ""
-                                  : reinterpret_cast<const char*>(stored.data());
+              out.lengths[i] = static_cast<int>(val.size());
+              out.values[i] = val.empty()
+                                  ? &empty_byte
+                                  : reinterpret_cast<const char*>(val.data());
             }
           },
           params[i]);

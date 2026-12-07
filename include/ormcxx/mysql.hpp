@@ -17,6 +17,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -119,8 +120,8 @@ class mysql_row_reader {
         return make_error(errc::type_conversion_failed,
                           "cannot convert floating MySQL column to int64");
       case col_kind::bytes:
-        return parse_num<std::int64_t>(slot_view(s),
-                                       "cannot convert MySQL text to int64");
+        return parse_strict_number<std::int64_t>(
+            slot_view(s), "cannot convert MySQL text to int64");
     }
     return make_error(errc::type_conversion_failed,
                       "cannot convert MySQL column to int64");
@@ -144,8 +145,8 @@ class mysql_row_reader {
         return make_error(errc::type_conversion_failed,
                           "cannot convert floating MySQL column to uint64");
       case col_kind::bytes:
-        return parse_num<std::uint64_t>(slot_view(s),
-                                        "cannot convert MySQL text to uint64");
+        return parse_strict_number<std::uint64_t>(
+            slot_view(s), "cannot convert MySQL text to uint64");
     }
     return make_error(errc::type_conversion_failed,
                       "cannot convert MySQL column to uint64");
@@ -164,8 +165,8 @@ class mysql_row_reader {
       case col_kind::u64:
         return static_cast<double>(s.u64_val);
       case col_kind::bytes:
-        return parse_num<double>(slot_view(s),
-                                 "cannot convert MySQL text to double");
+        return parse_strict_number<double>(
+            slot_view(s), "cannot convert MySQL text to double");
     }
     return make_error(errc::type_conversion_failed,
                       "cannot convert MySQL column to double");
@@ -182,11 +183,11 @@ class mysql_row_reader {
         return std::string(sv.data(), sv.size());
       }
       case col_kind::i64:
-        return format_num(s.i64_val);
+        return format_number(s.i64_val);
       case col_kind::u64:
-        return format_num(s.u64_val);
+        return format_number(s.u64_val);
       case col_kind::f64:
-        return format_num(s.f64_val);
+        return format_number(s.f64_val);
     }
     return std::string{};
   }
@@ -218,29 +219,6 @@ class mysql_row_reader {
     return std::string_view(s.buf.data(), n);
   }
 
-  template <typename Num>
-  [[nodiscard]] static expected<Num, error> parse_num(std::string_view sv,
-                                                      const char* msg) {
-    Num val{};
-    const char* begin = sv.data();
-    const char* end = sv.data() + sv.size();
-    auto [ptr, ec] = std::from_chars(begin, end, val);
-    if (ec != std::errc{} || ptr != end) {
-      return make_error(errc::type_conversion_failed, msg);
-    }
-    return val;
-  }
-
-  template <typename Num>
-  [[nodiscard]] static std::string format_num(Num v) {
-    char buf[64];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-    if (ec != std::errc{}) {
-      return {};
-    }
-    return std::string(buf, ptr);
-  }
-
   std::vector<col_slot>& slots_;
 };
 
@@ -265,6 +243,12 @@ struct mysql_options {
   int timeout_seconds{5};
   std::string charset{"utf8mb4"};
   std::size_t max_result_buffer_size{16u * 1024u * 1024u};
+  int read_timeout_seconds{30};
+  int write_timeout_seconds{30};
+  std::string ssl_ca{};
+  std::string ssl_cert{};
+  std::string ssl_key{};
+  bool streaming_fetch{false};
 };
 
 class mysql {
@@ -284,6 +268,7 @@ class mysql {
           alive_(std::move(other.alive_)),
           stmt_(std::exchange(other.stmt_, nullptr)),
           max_result_buffer_size_(other.max_result_buffer_size_),
+          streaming_fetch_(other.streaming_fetch_),
           sql_(std::move(other.sql_)) {}
 
     prepared_statement& operator=(prepared_statement&& other) noexcept {
@@ -293,6 +278,7 @@ class mysql {
         alive_ = std::move(other.alive_);
         stmt_ = std::exchange(other.stmt_, nullptr);
         max_result_buffer_size_ = other.max_result_buffer_size_;
+        streaming_fetch_ = other.streaming_fetch_;
         sql_ = std::move(other.sql_);
       }
       return *this;
@@ -311,7 +297,7 @@ class mysql {
       if (!exec_res) {
         return unexpected<error>(std::move(exec_res).error());
       }
-      return static_cast<std::uint64_t>(mysql_stmt_affected_rows(stmt_));
+      return mysql::safe_stmt_affected_rows(stmt_);
     }
 
     template <typename RowCallback>
@@ -323,7 +309,7 @@ class mysql {
       }
       stmt_reset_guard rguard{stmt_};
       return mysql::fetch_stmt_rows(stmt_, params, sql_,
-                                    max_result_buffer_size_,
+                                    max_result_buffer_size_, streaming_fetch_,
                                     std::forward<RowCallback>(on_row));
     }
 
@@ -341,11 +327,13 @@ class mysql {
 
     prepared_statement(std::shared_ptr<detail::mysql_conn_holder> holder,
                        std::shared_ptr<bool> alive, MYSQL_STMT* stmt,
-                       unsigned long max_buf, std::string sql) noexcept
+                       unsigned long max_buf, bool streaming_fetch,
+                       std::string sql) noexcept
         : holder_(std::move(holder)),
           alive_(std::move(alive)),
           stmt_(stmt),
           max_result_buffer_size_(max_buf),
+          streaming_fetch_(streaming_fetch),
           sql_(std::move(sql)) {}
 
     [[nodiscard]] bool is_usable() const noexcept {
@@ -366,6 +354,7 @@ class mysql {
     std::shared_ptr<bool> alive_{};
     MYSQL_STMT* stmt_{nullptr};
     unsigned long max_result_buffer_size_{16UL * 1024UL * 1024UL};
+    bool streaming_fetch_{false};
     std::string sql_{};
   };
 
@@ -385,6 +374,7 @@ class mysql {
       : holder_(std::move(other.holder_)),
         alive_(std::move(other.alive_)),
         in_transaction_(std::exchange(other.in_transaction_, false)),
+        streaming_fetch_(other.streaming_fetch_),
         max_result_buffer_size_(other.max_result_buffer_size_) {}
 
   mysql& operator=(mysql&& other) noexcept {
@@ -393,13 +383,16 @@ class mysql {
       holder_ = std::move(other.holder_);
       alive_ = std::move(other.alive_);
       in_transaction_ = std::exchange(other.in_transaction_, false);
+      streaming_fetch_ = other.streaming_fetch_;
       max_result_buffer_size_ = other.max_result_buffer_size_;
     }
     return *this;
   }
 
-  void set_max_result_buffer_size(unsigned long bytes) noexcept {
-    max_result_buffer_size_ = std::min(bytes, max_buffer_hard_limit);
+  void set_max_result_buffer_size(std::size_t bytes) noexcept {
+    const std::size_t clamped = std::min<std::size_t>(
+        bytes, static_cast<std::size_t>(max_buffer_hard_limit));
+    max_result_buffer_size_ = static_cast<unsigned long>(clamped);
   }
 
   [[nodiscard]] unsigned long max_result_buffer_size() const noexcept {
@@ -408,6 +401,10 @@ class mysql {
 
   [[nodiscard]] result<void> open_backend(const options& opts) {
     close();
+
+    static std::once_flag lib_init_flag;
+    std::call_once(lib_init_flag,
+                   [] { (void)mysql_library_init(0, nullptr, nullptr); });
 
     MYSQL* raw = mysql_init(nullptr);
     if (!raw) {
@@ -421,10 +418,35 @@ class mysql {
         return make_conn_error(raw, errc::connection_failed, {});
       }
     }
+    if (opts.read_timeout_seconds > 0) {
+      unsigned int rto = static_cast<unsigned int>(opts.read_timeout_seconds);
+      if (::mysql_options(raw, MYSQL_OPT_READ_TIMEOUT, &rto) != 0) {
+        return make_conn_error(raw, errc::connection_failed, {});
+      }
+    }
+    if (opts.write_timeout_seconds > 0) {
+      unsigned int wto = static_cast<unsigned int>(opts.write_timeout_seconds);
+      if (::mysql_options(raw, MYSQL_OPT_WRITE_TIMEOUT, &wto) != 0) {
+        return make_conn_error(raw, errc::connection_failed, {});
+      }
+    }
 
     const char* charset =
         opts.charset.empty() ? "utf8mb4" : opts.charset.c_str();
     if (::mysql_options(raw, MYSQL_SET_CHARSET_NAME, charset) != 0) {
+      return make_conn_error(raw, errc::connection_failed, {});
+    }
+
+    if (!opts.ssl_ca.empty() &&
+        ::mysql_options(raw, MYSQL_OPT_SSL_CA, opts.ssl_ca.c_str()) != 0) {
+      return make_conn_error(raw, errc::connection_failed, {});
+    }
+    if (!opts.ssl_cert.empty() &&
+        ::mysql_options(raw, MYSQL_OPT_SSL_CERT, opts.ssl_cert.c_str()) != 0) {
+      return make_conn_error(raw, errc::connection_failed, {});
+    }
+    if (!opts.ssl_key.empty() &&
+        ::mysql_options(raw, MYSQL_OPT_SSL_KEY, opts.ssl_key.c_str()) != 0) {
       return make_conn_error(raw, errc::connection_failed, {});
     }
 
@@ -443,8 +465,8 @@ class mysql {
     holder_ = std::move(h);
     alive_ = std::make_shared<bool>(true);
     in_transaction_ = false;
-    set_max_result_buffer_size(
-        static_cast<unsigned long>(opts.max_result_buffer_size));
+    streaming_fetch_ = opts.streaming_fetch;
+    set_max_result_buffer_size(opts.max_result_buffer_size);
     return {};
   }
 
@@ -459,6 +481,18 @@ class mysql {
 
   [[nodiscard]] bool is_open() const noexcept {
     return holder_ != nullptr && holder_->conn != nullptr;
+  }
+
+  [[nodiscard]] bool in_transaction() const noexcept {
+    MYSQL* conn = conn_handle();
+    if (!conn) {
+      return false;
+    }
+#ifdef SERVER_STATUS_IN_TRANS
+    return (conn->server_status & SERVER_STATUS_IN_TRANS) != 0;
+#else
+    return in_transaction_;
+#endif
   }
 
   [[nodiscard]] result<void> ping() {
@@ -502,7 +536,8 @@ class mysql {
       return unexpected<error>(std::move(stmt_res).error());
     }
     return prepared_statement(holder_, alive_, *stmt_res,
-                              max_result_buffer_size_, std::string(sql));
+                              max_result_buffer_size_, streaming_fetch_,
+                              std::string(sql));
   }
 
   [[nodiscard]] result<std::uint64_t> execute(
@@ -524,7 +559,7 @@ class mysql {
     if (!exec_res) {
       return unexpected<error>(std::move(exec_res).error());
     }
-    return static_cast<std::uint64_t>(mysql_stmt_affected_rows(*stmt_res));
+    return safe_stmt_affected_rows(*stmt_res);
   }
 
   [[nodiscard]] result<std::int64_t> execute_insert_id(
@@ -561,7 +596,7 @@ class mysql {
     }
     stmt_guard guard{*stmt_res};
 
-    const bool started_tx = !in_transaction_;
+    const bool started_tx = !in_transaction();
     if (started_tx) {
       auto br = begin();
       if (!br) {
@@ -578,8 +613,7 @@ class mysql {
         }
         return unexpected<error>(std::move(exec_res).error());
       }
-      total_affected +=
-          static_cast<std::uint64_t>(mysql_stmt_affected_rows(*stmt_res));
+      total_affected += safe_stmt_affected_rows(*stmt_res);
       (void)mysql_stmt_reset(*stmt_res);
     }
 
@@ -607,7 +641,7 @@ class mysql {
     }
     stmt_guard guard{*stmt_res};
     return fetch_stmt_rows(*stmt_res, params, sql, max_result_buffer_size_,
-                           std::forward<RowCallback>(on_row));
+                           streaming_fetch_, std::forward<RowCallback>(on_row));
   }
 
  private:
@@ -648,12 +682,11 @@ class mysql {
   };
 
   struct param_storage {
+    char empty_sentinel{'\0'};
     std::deque<signed char> bools;
     std::deque<std::int64_t> i64s;
     std::deque<std::uint64_t> u64s;
     std::deque<double> doubles;
-    std::deque<std::string> strings;
-    std::deque<blob> blobs;
     std::deque<unsigned long> lengths;
     std::deque<detail::mysql_null_t> nulls;
   };
@@ -662,12 +695,29 @@ class mysql {
     return holder_ ? holder_->conn : nullptr;
   }
 
+  [[nodiscard]] static std::uint64_t safe_stmt_affected_rows(
+      MYSQL_STMT* stmt) noexcept {
+    const my_ulonglong affected = mysql_stmt_affected_rows(stmt);
+    if (affected == static_cast<my_ulonglong>(-1)) {
+      return 0;
+    }
+    return static_cast<std::uint64_t>(affected);
+  }
+
+  [[nodiscard]] static std::string extract_sqlstate(const char* st) {
+    if (!st || st[0] == '\0' || std::string_view(st) == "00000") {
+      return {};
+    }
+    return std::string(st);
+  }
+
   [[nodiscard]] static unexpected<error> make_conn_error(MYSQL* conn, errc code,
                                                          std::string_view sql) {
     const unsigned int err_no = mysql_errno(conn);
     const char* msg = mysql_error(conn);
     return make_error(code, msg ? std::string(msg) : std::string{},
-                      static_cast<int>(err_no), std::string(sql));
+                      static_cast<int>(err_no), std::string(sql),
+                      extract_sqlstate(mysql_sqlstate(conn)));
   }
 
   [[nodiscard]] static unexpected<error> make_stmt_error(MYSQL_STMT* stmt,
@@ -676,7 +726,8 @@ class mysql {
     const unsigned int err_no = mysql_stmt_errno(stmt);
     const char* msg = mysql_stmt_error(stmt);
     return make_error(code, msg ? std::string(msg) : std::string{},
-                      static_cast<int>(err_no), std::string(sql));
+                      static_cast<int>(err_no), std::string(sql),
+                      extract_sqlstate(mysql_stmt_sqlstate(stmt)));
   }
 
   [[nodiscard]] result<void> exec_control_sql(const char* sql) {
@@ -702,11 +753,30 @@ class mysql {
                          static_cast<unsigned long>(sql.size())) != 0) {
       return make_conn_error(conn, errc::execute_failed, sql);
     }
-    const auto affected = mysql_affected_rows(conn);
-    if (affected == static_cast<my_ulonglong>(-1)) {
-      return std::uint64_t{0};
+    std::uint64_t total_affected = 0;
+    while (true) {
+      if (mysql_field_count(conn) > 0) {
+        MYSQL_RES* res = mysql_store_result(conn);
+        if (!res) {
+          return make_conn_error(conn, errc::fetch_failed, sql);
+        }
+        mysql_free_result(res);
+      }
+      else {
+        const auto affected = mysql_affected_rows(conn);
+        if (affected != static_cast<my_ulonglong>(-1)) {
+          total_affected += static_cast<std::uint64_t>(affected);
+        }
+      }
+      const int next_rc = mysql_next_result(conn);
+      if (next_rc > 0) {
+        return make_conn_error(conn, errc::execute_failed, sql);
+      }
+      if (next_rc < 0) {
+        break;
+      }
     }
-    return static_cast<std::uint64_t>(affected);
+    return total_affected;
   }
 
   [[nodiscard]] static result<MYSQL_STMT*> prepare_stmt(MYSQL* conn,
@@ -732,7 +802,7 @@ class mysql {
   [[nodiscard]] static result<void> fetch_stmt_rows(
       MYSQL_STMT* stmt, std::span<const sql_value> params,
       std::string_view sql, unsigned long max_result_buffer_size,
-      RowCallback&& on_row) {
+      bool streaming_fetch, RowCallback&& on_row) {
     MYSQL_RES* meta = mysql_stmt_result_metadata(stmt);
     res_guard meta_guard{meta};
 
@@ -745,7 +815,7 @@ class mysql {
       return {};
     }
 
-    if (mysql_stmt_store_result(stmt) != 0) {
+    if (!streaming_fetch && mysql_stmt_store_result(stmt) != 0) {
       return make_stmt_error(stmt, errc::fetch_failed, sql);
     }
     stmt_res_guard res_store_guard{stmt};
@@ -946,13 +1016,10 @@ class mysql {
                 return;
               }
               const unsigned long len = static_cast<unsigned long>(val.size());
-              storage.strings.push_back(val);
-              if (storage.strings.back().empty()) {
-                storage.strings.back().resize(1);
-              }
               storage.lengths.push_back(len);
               b.buffer_type = MYSQL_TYPE_STRING;
-              b.buffer = storage.strings.back().data();
+              b.buffer = val.empty() ? static_cast<void*>(&storage.empty_sentinel)
+                                     : const_cast<char*>(val.data());
               b.buffer_length = len;
               b.length = &storage.lengths.back();
             }
@@ -963,13 +1030,10 @@ class mysql {
                 return;
               }
               const unsigned long len = static_cast<unsigned long>(val.size());
-              storage.blobs.push_back(val);
-              if (storage.blobs.back().empty()) {
-                storage.blobs.back().resize(1);
-              }
               storage.lengths.push_back(len);
               b.buffer_type = MYSQL_TYPE_BLOB;
-              b.buffer = storage.blobs.back().data();
+              b.buffer = val.empty() ? static_cast<void*>(&storage.empty_sentinel)
+                                     : const_cast<std::byte*>(val.data());
               b.buffer_length = len;
               b.length = &storage.lengths.back();
             }
@@ -996,6 +1060,7 @@ class mysql {
   std::shared_ptr<detail::mysql_conn_holder> holder_{};
   std::shared_ptr<bool> alive_{};
   bool in_transaction_{false};
+  bool streaming_fetch_{false};
   unsigned long max_result_buffer_size_{16UL * 1024UL * 1024UL};
 };
 
